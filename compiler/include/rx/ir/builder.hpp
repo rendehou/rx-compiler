@@ -6,6 +6,8 @@ namespace rx::ir {
 
     class IRBuilder {//builder负责生成llvm ir代码
     public:
+
+        BlockId currentBlock() const;//查找基本块
         IRBuilder(IRModule& module, FunctionId function);
 
         // 基本块管理

@@ -16,10 +16,14 @@ namespace rx::ir {
 
         // 生成整个模块
         IRModule generateProgram(const ast::Program& program);
+        
+        BlockId currentBlock() const;
 
     private:
         // 固定的语义信息
         const semantic::SemanticInfo& info_;
+
+        BlockId current_block_;
 
         // 正在生成的 IR 模块
         IRModule module_;

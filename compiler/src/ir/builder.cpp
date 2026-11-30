@@ -4,6 +4,9 @@
 
 namespace rx::ir{
 
+    BlockId IRBuilder::currentBlock() const {
+        return current_block_;
+    }
     IRValue IRBuilder::createBinary(
         IROpcode opcode,
         const IRValue& left,

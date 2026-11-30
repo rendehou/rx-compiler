@@ -71,10 +71,7 @@ namespace rx::semantic {
         
         // 对变量绑定直接给出类型
         std::unordered_map<BindingId, Type> binding_types;
-
-        // 函数调用表
-        std::unordered_map<NodeId, CallResolution> calls;
-
+        
         // 函数信息表
         std::unordered_map<NodeId, FunctionInfo> functions;
 
