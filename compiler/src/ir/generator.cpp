@@ -764,4 +764,408 @@ namespace rx::ir{
     }
 
 
+    bool sameIRType( //判断是不是相同的ir类型
+        const IRType& left,
+        const IRType& right
+    ) {
+        if (left.kind != right.kind) {
+            return false;
+        }
+
+        switch (left.kind) {
+
+            case IRTypeKind::Integer:
+                return left.bits == right.bits;
+
+            case IRTypeKind::NamedStruct:
+                return left.name == right.name;
+
+            case IRTypeKind::Array:
+                return left.length == right.length &&
+                    left.element && right.element &&
+                    sameIRType(*left.element, *right.element);
+
+            case IRTypeKind::LiteralStruct:
+                if (left.fields.size() != right.fields.size()) {
+                    return false;
+                }
+                for (std::size_t i = 0; i < left.fields.size(); ++i) {
+                    if (!sameIRType( left.fields[i], right.fields[i])) {
+                        return false;
+                    }
+                }
+                return true;
+
+            default:
+                return true;
+        }
+    }
+
+
+    bool isPlaceExpression(const ast::Expr& expr) {//是否可以存储
+
+        switch (expr.category) {
+            case ast::NodeKind::PathExpr:
+            case ast::NodeKind::FieldAccessExpr:
+            case ast::NodeKind::IndexExpr:
+                return true;
+
+            case ast::NodeKind::UnaryExpr:
+                return static_cast<const ast::UnaryExpr&>(expr).op == ast::UnaryOperator::Dereference;
+
+            default:
+                return false;
+        }
+    }
+
+
+
+    PlaceResult IRGenerator::emitPlace(
+        const ast::Expr& expr,
+        FunctionContext& context
+    ) {
+        PlaceResult result;
+
+        // 普通变量
+        if (expr.category == ast::NodeKind::PathExpr) {
+
+            const ast::PathExpr& path =
+                static_cast<const ast::PathExpr&>(expr);
+
+            semantic::BindingId binding_id =
+                info_.bindings.at(path.node_id);
+
+            result.place = context.locals.at(binding_id);
+            result.has_place = true;
+
+            return result;
+        }
+
+        // 解引用
+        if (expr.category == ast::NodeKind::UnaryExpr) {
+
+            const ast::UnaryExpr& unary =
+                static_cast<const ast::UnaryExpr&>(expr);
+
+            if (unary.op != ast::UnaryOperator::Dereference ||
+                !unary.operand) {
+                throw std::runtime_error("emitPlace");
+            }
+
+            IRResult pointer = generateExpr(
+                *unary.operand,
+                context
+            );
+
+            if (!pointer.falls_through) {
+                result.falls_through = false;
+                return result;
+            }
+
+            if (!pointer.has_value ||
+                pointer.value.type.kind != IRTypeKind::Pointer) {
+                throw std::runtime_error("emitPlace");
+            }
+
+            result.place.address = pointer.value;
+            result.place.type = lowerType(
+                info_.expr_types.at(expr.node_id)
+            );
+
+            result.has_place = true;
+
+            return result;
+        }
+
+        // 结构体字段
+        if (expr.category == ast::NodeKind::FieldAccessExpr) {
+
+            const ast::FieldAccessExpr& field =
+                static_cast<const ast::FieldAccessExpr&>(expr);
+
+            if (!field.base) {
+                throw std::runtime_error("emitPlace");
+            }
+
+            semantic::Type base_type =
+                info_.expr_types.at(field.base->node_id);
+
+            IRValue base_address;
+
+            // 直接访问结构体
+            if (base_type.isStruct()) {
+
+                if (isPlaceExpression(*field.base)) {
+
+                    PlaceResult base = emitPlace(
+                        *field.base,
+                        context
+                    );
+
+                    if (!base.falls_through) {
+                        return base;
+                    }
+
+                    base_address = base.place.address;
+                }
+                else {
+
+                    IRResult base = generateExpr(
+                        *field.base,
+                        context
+                    );
+
+                    if (!base.falls_through) {
+                        result.falls_through = false;
+                        return result;
+                    }
+
+                    if (!base.has_value) {
+                        throw std::runtime_error("emitPlace");
+                    }
+
+                    base_address = context.builder.createAlloca(
+                        lowerType(base_type)
+                    );
+
+                    context.builder.createStore(
+                        base.value,
+                        base_address
+                    );
+                }
+            }
+            else {
+
+                // 引用或 Box 自动解引用
+                IRResult base = generateExpr(
+                    *field.base,
+                    context
+                );
+
+                if (!base.falls_through) {
+                    result.falls_through = false;
+                    return result;
+                }
+
+                if (!base.has_value ||
+                    base.value.type.kind != IRTypeKind::Pointer) {
+                    throw std::runtime_error("emitPlace");
+                }
+
+                base_address = base.value;
+
+                while (!base_type.isStruct()) {
+
+                    if ((!base_type.isReference() &&
+                        !base_type.isBox()) ||
+                        !base_type.inner) {
+                        throw std::runtime_error("emitPlace");
+                    }
+
+                    // 如果内部还是指针类型，需要读取内层指针
+                    if (base_type.inner->isReference() ||
+                        base_type.inner->isBox()) {
+
+                        base_address = context.builder.createLoad(
+                            lowerType(*base_type.inner),
+                            base_address
+                        );
+                    }
+
+                    base_type = *base_type.inner;
+                }
+            }
+
+            // 查找结构体信息
+            const semantic::StructInfo* struct_info = nullptr;
+
+            for (const auto& entry : info_.structs) {
+
+                if (entry.second.name == base_type.struct_name) {
+                    struct_info = &entry.second;
+                    break;
+                }
+            }
+
+            if (!struct_info) {
+                throw std::runtime_error("emitPlace");
+            }
+
+            // 查找字段
+            const semantic::StructFieldInfo* field_info = nullptr;
+
+            for (const auto& item : struct_info->fields) {
+
+                if (item.name == field.field) {
+                    field_info = &item;
+                    break;
+                }
+            }
+
+            if (!field_info) {
+                throw std::runtime_error("emitPlace");
+            }
+
+            // GEP 索引，其中第0个是field_index
+            IRValue zero;
+            zero.kind = IRValueKind::IntegerConstant;
+            zero.type.kind = IRTypeKind::Integer;
+            zero.type.bits = 32;
+            zero.integer = 0;
+
+            IRValue index;
+            index.kind = IRValueKind::IntegerConstant;
+            index.type.kind = IRTypeKind::Integer;
+            index.type.bits = 32;
+            index.integer = static_cast<std::int64_t>(field_info->index);
+
+            result.place.address = context.builder.createGEP(
+                lowerType(base_type),
+                base_address,
+                {zero, index}
+            );
+
+            result.place.type = lowerType(field_info->type);
+            result.has_place = true;
+
+            return result;
+        }
+
+        // 数组索引
+        if (expr.category == ast::NodeKind::IndexExpr) {
+
+            const ast::IndexExpr& index_expr =
+                static_cast<const ast::IndexExpr&>(expr);
+
+            if (!index_expr.base || !index_expr.index) {
+                throw std::runtime_error("emitPlace");
+            }
+
+            semantic::Type base_type = info_.expr_types.at(index_expr.base->node_id);
+
+            IRValue base_address;
+
+            // 直接访问数组
+            if (base_type.isArray()) {
+
+                if (isPlaceExpression(*index_expr.base)) {
+
+                    PlaceResult base = emitPlace(
+                        *index_expr.base,
+                        context
+                    );
+
+                    if (!base.falls_through) {
+                        return base;
+                    }
+
+                    base_address = base.place.address;
+                }
+                else {
+
+                    IRResult base = generateExpr(
+                        *index_expr.base,
+                        context
+                    );
+
+                    if (!base.falls_through) {
+                        result.falls_through = false;
+                        return result;
+                    }
+
+                    if (!base.has_value) {
+                        throw std::runtime_error("emitPlace");
+                    }
+
+                    base_address = context.builder.createAlloca(
+                        lowerType(base_type)
+                    );
+
+                    context.builder.createStore(
+                        base.value,
+                        base_address
+                    );
+                }
+            }
+            else {
+
+                // 处理引用或 Box 指向的数组
+                IRResult base = generateExpr(
+                    *index_expr.base,
+                    context
+                );
+
+                if (!base.falls_through) {
+                    result.falls_through = false;
+                    return result;
+                }
+
+                if (!base.has_value ||
+                    base.value.type.kind != IRTypeKind::Pointer) {
+                    throw std::runtime_error("emitPlace");
+                }
+
+                base_address = base.value;
+
+                while (!base_type.isArray()) {
+
+                    if ((!base_type.isReference() &&
+                        !base_type.isBox()) ||
+                        !base_type.inner) {
+                        throw std::runtime_error("emitPlace");
+                    }
+
+                    if (base_type.inner->isReference() ||
+                        base_type.inner->isBox()) {
+
+                        base_address = context.builder.createLoad(
+                            lowerType(*base_type.inner),
+                            base_address
+                        );
+                    }
+
+                    base_type = *base_type.inner;
+                }
+            }
+
+            if (!base_type.inner) {
+                throw std::runtime_error("emitPlace");
+            }
+
+            // 生成索引
+            IRResult index = generateExpr(
+                *index_expr.index,
+                context
+            );
+
+            if (!index.falls_through) {
+                result.falls_through = false;
+                return result;
+            }
+
+            if (!index.has_value) {
+                throw std::runtime_error("emitPlace");
+            }
+
+            IRValue zero;
+            zero.kind = IRValueKind::IntegerConstant;
+            zero.type.kind = IRTypeKind::Integer;
+            zero.type.bits = 32;
+            zero.integer = 0;
+
+            result.place.address = context.builder.createGEP(
+                lowerType(base_type),
+                base_address,
+                {zero, index.value}
+            );
+
+            result.place.type = lowerType(*base_type.inner);
+            result.has_place = true;
+
+            return result;
+        }
+
+        throw std::runtime_error("emitPlace");
+    }
+
 }
