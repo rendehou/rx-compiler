@@ -1168,4 +1168,242 @@ namespace rx::ir{
         throw std::runtime_error("emitPlace");
     }
 
+    IRResult IRGenerator::emitRead(
+        const IRPlace& place,
+        FunctionContext& context
+    ) {
+        if (place.address.type.kind != IRTypeKind::Pointer || place.type.kind == IRTypeKind::Void) {
+            throw std::runtime_error("emitRead");
+        }
+
+        IRValue value = context.builder.createLoad(
+            place.type,
+            place.address
+        );
+
+        IRResult result;
+        result.has_value = true;
+        result.value = value;
+
+        return result;
+    }
+
+    void IRGenerator::emitWrite(
+        const IRPlace& place,
+        const IRValue& value,
+        FunctionContext& context
+    ) {
+        if (place.address.type.kind != IRTypeKind::Pointer || place.type.kind == IRTypeKind::Void || !sameIRType(place.type, value.type)) {
+            throw std::runtime_error("emitWrite");
+        }
+        context.builder.createStore(
+            value,
+            place.address
+        );
+    }
+
+    IRResult IRGenerator::emitClone(
+        const IRValue& value,
+        const semantic::Type& type,
+        FunctionContext& context
+    ) {
+        IRResult result;
+
+        IRType ir_type = lowerType(type);
+
+        if (type.isUnit()) {
+            return result;
+        }
+
+        if (type.isNever() || type.isError() || !sameIRType(value.type, ir_type)) {
+            throw std::runtime_error("emitClone");
+        }
+
+        // 基本类型和共享引用直接复制
+        if (type.isInteger() || type.isBool()) {
+            result.has_value = true;
+            result.value = value;
+            return result;
+        }
+
+        if (type.isReference()) {
+            if (type.mutable_reference) {
+                throw std::runtime_error("emitClone");
+            }
+
+            result.has_value = true;
+            result.value = value;
+            return result;
+        }
+
+        // 数组,逐个 Clone 元素
+        if (type.isArray()) {
+
+            if (!type.inner) {
+                throw std::runtime_error("emitClone");
+            }
+            IRType element_type = lowerType(*type.inner);
+            if (element_type.kind == IRTypeKind::Void) {
+                throw std::runtime_error("emitClone");
+            }
+            // 保存源数组
+            IRValue source_address = context.builder.createAlloca(ir_type);
+            context.builder.createStore(
+                value,
+                source_address
+            );
+
+            // 创建目标数组
+            IRValue target_address = context.builder.createAlloca(ir_type);
+
+            IRValue zero;
+            zero.kind = IRValueKind::IntegerConstant;
+            zero.type.kind = IRTypeKind::Integer;
+            zero.type.bits = 32;
+            zero.integer = 0;
+
+            // 逐个复制元素
+            for (std::uint64_t i = 0; i < type.array_length; ++i) {
+
+                IRValue index;
+                index.kind = IRValueKind::IntegerConstant;
+                index.type.kind = IRTypeKind::Integer;
+                index.type.bits = 32;
+                index.integer = static_cast<std::int64_t>(i);
+
+                IRValue source_element = context.builder.createGEP(
+                    ir_type,
+                    source_address,
+                    {zero, index}
+                );
+
+                IRValue element_value = context.builder.createLoad(
+                    element_type,
+                    source_element
+                );
+
+                IRResult cloned = emitClone(
+                    element_value,
+                    *type.inner,
+                    context
+                );
+
+                if (!cloned.falls_through || !cloned.has_value) {
+                    throw std::runtime_error("emitClone");
+                }
+
+                IRValue target_element = context.builder.createGEP(
+                    ir_type,
+                    target_address,
+                    {zero, index}
+                );
+
+                context.builder.createStore(
+                    cloned.value,
+                    target_element
+                );
+            }
+
+            result.value = context.builder.createLoad(
+                ir_type,
+                target_address
+            );
+
+            result.has_value = true;
+            return result;
+        }
+
+        // Struct,逐个 Clone 字段
+        if (type.isStruct()) {
+
+            const semantic::StructInfo* struct_info = nullptr;
+
+            for (const auto& entry : info_.structs) {
+
+                if (entry.second.name == type.struct_name) {
+                    struct_info = &entry.second;
+                    break;
+                }
+            }
+
+            if (!struct_info) {
+                throw std::runtime_error("emitClone");
+            }
+
+            IRValue source_address =
+                context.builder.createAlloca(ir_type);
+
+            context.builder.createStore(
+                value,
+                source_address
+            );
+
+            IRValue target_address =
+                context.builder.createAlloca(ir_type);
+
+            IRValue zero;
+            zero.kind = IRValueKind::IntegerConstant;
+            zero.type.kind = IRTypeKind::Integer;
+            zero.type.bits = 32;
+            zero.integer = 0;
+
+            for (const auto& field : struct_info->fields) {
+
+                IRType field_type = lowerType(field.type);
+
+                if (field_type.kind == IRTypeKind::Void) {
+                    throw std::runtime_error("emitClone");
+                }
+
+                IRValue index;
+                index.kind = IRValueKind::IntegerConstant;
+                index.type.kind = IRTypeKind::Integer;
+                index.type.bits = 32;
+                index.integer = static_cast<std::int64_t>(field.index);
+
+                IRValue source_field = context.builder.createGEP(
+                    ir_type,
+                    source_address,
+                    {zero, index}
+                );
+
+                IRValue field_value = context.builder.createLoad(
+                    field_type,
+                    source_field
+                );
+
+                IRResult cloned = emitClone(
+                    field_value,
+                    field.type,
+                    context
+                );
+
+                if (!cloned.falls_through || !cloned.has_value) {
+                    throw std::runtime_error("emitClone");
+                }
+
+                IRValue target_field = context.builder.createGEP(
+                    ir_type,
+                    target_address,
+                    {zero, index}
+                );
+
+                context.builder.createStore(
+                    cloned.value,
+                    target_field
+                );
+            }
+
+            result.value = context.builder.createLoad(
+                ir_type,
+                target_address
+            );
+
+            result.has_value = true;
+            return result;
+        }
+
+        // (Box和Vec需要Runtime) TBD
+        throw std::runtime_error("emitClone");
+    }
 }
