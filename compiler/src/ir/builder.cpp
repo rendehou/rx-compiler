@@ -7,6 +7,67 @@ namespace rx::ir{
     BlockId IRBuilder::currentBlock() const {
         return current_block_;
     }
+
+    IRBuilder::IRBuilder(
+        IRModule& module,
+        FunctionId function
+    ) : module_(module), function_(function) {
+
+        if (function >= module_.functions.size()) {
+            throw std::runtime_error("IRBuilder");
+        }
+
+        next_value_ = module_.functions[function].parameters.size();
+    }
+
+
+    BlockId IRBuilder::createBlock(
+        const std::string& name
+    ) {
+        IRFunction& function = module_.functions[function_];
+
+        IRBasicBlock block;
+        block.id = function.blocks.size();
+        block.name = name;
+
+        function.blocks.push_back(block);
+
+        return block.id;
+    }
+
+
+    void IRBuilder::setInsertPoint(BlockId block) {
+
+        if (block >= module_.functions[function_].blocks.size()) {
+            throw std::runtime_error("setInsertPoint");
+        }
+
+        current_block_ = block;
+    }
+
+
+    bool IRBuilder::isTerminated() const {
+
+        const IRFunction& function = module_.functions[function_];
+
+        if (current_block_ >= function.blocks.size()) {
+            throw std::runtime_error("isTerminated");
+        }
+
+        const IRBasicBlock& block = function.blocks[current_block_];
+
+        if (block.instructions.empty()) {
+            return false;
+        }
+
+        IROpcode opcode = block.instructions.back().opcode;
+
+        return opcode == IROpcode::Br ||
+            opcode == IROpcode::CondBr ||
+            opcode == IROpcode::Ret ||
+            opcode == IROpcode::Unreachable;
+    }
+
     IRValue IRBuilder::createBinary(
         IROpcode opcode,
         const IRValue& left,
