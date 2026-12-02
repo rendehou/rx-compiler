@@ -32,10 +32,6 @@ namespace rx::ir{
         const ast::FunctionItem& function,
         FunctionId id
     ) {
-        if (!function.body) {
-            throw std::runtime_error("generateFunction");
-        }
-
         IRFunction& ir_function = module_.functions.at(id);
 
         // 获取 Semantic 保存的函数信息
@@ -110,10 +106,6 @@ namespace rx::ir{
         // 按顺序生成普通语句
         for (const auto& statement : block.statements) {
 
-            if (!statement) {
-                throw std::runtime_error("generateBlock");
-            }
-
             IRResult result = generateStatement(
                 *statement,
                 context
@@ -127,10 +119,11 @@ namespace rx::ir{
 
         // 生成块末尾表达式
         if (block.tail) {
-            return generateExpr(
-                *block.tail,
-                context
-            );
+            IRResult result = generateExpr(*block.tail, context);
+            if (result.falls_through && result.has_value) {
+                result.value = emitReferenceCoercion(*block.tail, result.value, context);
+            }
+            return result;
         }
 
         // 没有末尾表达式，结果为 Unit
@@ -188,10 +181,6 @@ namespace rx::ir{
                 const ast::BlockExpr& block =
                     static_cast<const ast::BlockExpr&>(expr);
 
-                if (!block.block) {
-                    throw std::runtime_error("generateExpr");
-                }
-
                 return generateBlock(
                     *block.block,
                     context
@@ -227,6 +216,36 @@ namespace rx::ir{
         }
     }
 
+
+    IRValue IRGenerator::emitValueDerefs(
+        IRValue value,
+        semantic::Type type,
+        std::size_t count,
+        FunctionContext& context
+    ) {
+        for (std::size_t i = 0; i < count; ++i) {
+            type = *type.inner;
+            value = context.builder.createLoad(lowerType(type), value);
+        }
+        return value;
+    }
+
+    IRValue IRGenerator::emitReferenceCoercion(
+        const ast::Expr& expr,
+        IRValue value,
+        FunctionContext& context
+    ) {
+        auto it = info_.coercions.find(expr.node_id);
+        if (it == info_.coercions.end()) {
+            return value;
+        }
+        semantic::Type type = *info_.expr_types.at(expr.node_id).inner;
+        for (std::size_t i = 0; i < it->second.pointee_derefs; ++i) {
+            value = context.builder.createLoad(lowerType(type), value);
+            type = *type.inner;
+        }
+        return value;
+    }
 
     IRType IRGenerator::lowerType(
         const semantic::Type& type
@@ -265,10 +284,6 @@ namespace rx::ir{
                 break;
 
             case semantic::TypeKind::Array:
-                if (!type.inner) {
-                    throw std::runtime_error("lowerType");
-                }
-
                 result.kind = IRTypeKind::Array;
                 result.element = std::make_shared<IRType>(
                     lowerType(*type.inner)
@@ -545,7 +560,7 @@ namespace rx::ir{
         if (statement.initializer) {
             emitWrite(
                 place,
-                initializer.value,
+                emitReferenceCoercion(*statement.initializer, initializer.value, context),
                 context
             );
         }
@@ -559,10 +574,6 @@ namespace rx::ir{
         const ast::UnaryExpr& expr,
         FunctionContext& context
     ) {
-        if (!expr.operand) {
-            throw std::runtime_error("generateUnary");
-        }
-
         // 先生成操作数
         IRResult operand = generateExpr(*expr.operand, context);
 
@@ -575,6 +586,12 @@ namespace rx::ir{
         }
 
         IRValue result_value;
+        operand.value = emitValueDerefs(
+            operand.value,
+            info_.expr_types.at(expr.operand->node_id),
+            info_.unary_derefs.count(expr.node_id) ? info_.unary_derefs.at(expr.node_id) : 0,
+            context
+        );
 
         switch (expr.op) {
 
@@ -630,10 +647,6 @@ namespace rx::ir{
         const ast::CastExpr& expr,
         FunctionContext& context
     ) {
-        if (!expr.value) {
-            throw std::runtime_error("generateCast");
-        }
-
         // 生成源表达式
         IRResult source = generateExpr(*expr.value, context);
 
@@ -692,14 +705,8 @@ namespace rx::ir{
         const ast::BinaryExpr& expr,
         FunctionContext& context
     ) {
-        if (!expr.left || !expr.right) {
-            throw std::runtime_error("generateBinary");
-        }
-
-        // 获取左右操作数的语义类型
-        semantic::Type left_type = info_.expr_types.at(expr.left->node_id);
-
-        semantic::Type right_type = info_.expr_types.at(expr.right->node_id);
+        const semantic::BinaryAdjustments& adjustments =
+            info_.binary_adjustments.at(expr.node_id);
 
         // 先生成左操作数
         IRResult left = generateExpr(*expr.left, context);
@@ -802,68 +809,25 @@ namespace rx::ir{
         IRValue left_value = left.value;
         IRValue right_value = right.value;
 
-        // 算术、位运算允许一层共享引用
-        if (left_type.isReference() && !left_type.mutable_reference &&
-            left_type.inner && (left_type.inner->isInteger() ||
-            left_type.inner->isBool())) {
-
-            left_value = context.builder.createLoad(
-                lowerType(*left_type.inner),
-                left_value
-            );
-
-            left_type = *left_type.inner;
-        }
-
-        if (right_type.isReference() && !right_type.mutable_reference &&
-            right_type.inner && (right_type.inner->isInteger() ||
-            right_type.inner->isBool())) {
-
-            right_value = context.builder.createLoad(
-                lowerType(*right_type.inner),
-                right_value
-            );
-
-            right_type = *right_type.inner;
-        }
-
-        // 比较操作允许自动解引用引用
-        if (expr.op == ast::BinaryOperator::Equal ||
-            expr.op == ast::BinaryOperator::NotEqual ||
-            expr.op == ast::BinaryOperator::Less ||
-            expr.op == ast::BinaryOperator::LessEqual ||
-            expr.op == ast::BinaryOperator::Greater ||
-            expr.op == ast::BinaryOperator::GreaterEqual) {
-
-            while (left_type.isReference() && left_type.inner) {
-                left_value = context.builder.createLoad(
-                    lowerType(*left_type.inner),
-                    left_value
-                );
-                left_type = *left_type.inner;
-            }
-
-            while (right_type.isReference() && right_type.inner) {
-                right_value = context.builder.createLoad(
-                    lowerType(*right_type.inner),
-                    right_value
-                );
-                right_type = *right_type.inner;
-            }
-        }
-
-        // 当前普通运算要求两个操作数都是整数或 bool
-        if ((!left_type.isInteger() && !left_type.isBool()) ||
-            (!right_type.isInteger() && !right_type.isBool())) {
-            throw std::runtime_error("generateBinary");
-        }
+        left_value = emitValueDerefs(
+            left_value,
+            info_.expr_types.at(expr.left->node_id),
+            adjustments.left_derefs,
+            context
+        );
+        right_value = emitValueDerefs(
+            right_value,
+            info_.expr_types.at(expr.right->node_id),
+            adjustments.right_derefs,
+            context
+        );
 
         IRValue value;
         IROpcode opcode = IROpcode::Add;
         IRPredicate predicate = IRPredicate::EQ;
 
         bool is_comparison = false;
-        bool is_signed = left_type.isSignedInteger();
+        bool is_signed = adjustments.is_signed;
 
         switch (expr.op) {
 
@@ -949,10 +913,6 @@ namespace rx::ir{
         }
 
         if (is_comparison) {
-            if (left_type != right_type || (!left_type.isInteger() && !left_type.isBool())) {
-                throw std::runtime_error("generateBinary");
-            }
-
             value = context.builder.createICmp(
                 predicate,
                 left_value,
@@ -960,19 +920,6 @@ namespace rx::ir{
             );
         }
         else {
-            if (left_value.type.kind != IRTypeKind::Integer ||
-                right_value.type.kind != IRTypeKind::Integer ||
-                left_value.type.bits != right_value.type.bits) {
-                throw std::runtime_error("generateBinary");
-            }
-
-            // 移位操作允许左右两侧语义类型不同
-            if (expr.op != ast::BinaryOperator::ShiftLeft &&
-                expr.op != ast::BinaryOperator::ShiftRight &&
-                left_type != right_type) {
-                throw std::runtime_error("generateBinary");
-            }
-
             value = context.builder.createBinary(
                 opcode,
                 left_value,
@@ -985,6 +932,181 @@ namespace rx::ir{
         result.value = value;
 
         return result;
+    }
+
+
+    IRResult IRGenerator::generateReturn(
+        const ast::ReturnExpr& expr,
+        FunctionContext& context
+    ) {
+        IRResult result;
+        result.falls_through = false;
+
+        // return;
+        if (!expr.value) {
+            context.builder.createRet();
+            return result;
+        }
+
+        // return value;
+        IRResult value = generateExpr(
+            *expr.value,
+            context
+        );
+
+        // 如果返回值表达式本身已经终结
+        if (!value.falls_through) {
+            return value;
+        }
+
+        // Unit 类型不需要传递实际的 SSA 值
+        if (context.return_type.kind == IRTypeKind::Void) {
+            context.builder.createRet();
+            return result;
+        }
+
+        if (!value.has_value) {
+            throw std::runtime_error("generateReturn");
+        }
+
+        context.builder.createRet(
+            emitReferenceCoercion(*expr.value, value.value, context)
+        );
+
+        return result;
+    }
+
+
+    IRResult IRGenerator::generateAssignment(
+        const ast::AssignmentExpr& expr,
+        FunctionContext& context
+    ) {
+        // 获取赋值目标的地址
+        PlaceResult place = emitPlace(
+            *expr.place,
+            context
+        );
+
+        if (!place.falls_through) {
+            IRResult result;
+            result.falls_through = false;
+            return result;
+        }
+
+        if (!place.has_place) {
+            throw std::runtime_error("generateAssignment");
+        }
+
+        // 对于复合赋值，先读取旧值
+        IRResult old_value;
+
+        if (expr.op != ast::AssignmentOperator::Assign) {
+            old_value = emitRead(place.place, context);
+        }
+
+        // 生成右侧表达式
+        IRResult right = generateExpr(
+            *expr.value,
+            context
+        );
+
+        if (!right.falls_through) {
+            return right;
+        }
+
+        if (!right.has_value) {
+            throw std::runtime_error("generateAssignment");
+        }
+
+        // 普通赋值
+        if (expr.op == ast::AssignmentOperator::Assign) {
+            emitWrite(
+                place.place,
+                emitReferenceCoercion(*expr.value, right.value, context),
+                context
+            );
+
+            return IRResult();
+        }
+
+        const semantic::AssignmentAdjustments& adjustments =
+            info_.assignment_adjustments.at(expr.node_id);
+
+        IRValue right_value = emitValueDerefs(
+            right.value,
+            info_.expr_types.at(expr.value->node_id),
+            adjustments.right_derefs,
+            context
+        );
+
+        IROpcode opcode = IROpcode::Add;
+        bool is_signed = adjustments.is_signed;
+
+        switch (expr.op) {
+
+            case ast::AssignmentOperator::Add:
+                opcode = IROpcode::Add;
+                break;
+
+            case ast::AssignmentOperator::Subtract:
+                opcode = IROpcode::Sub;
+                break;
+
+            case ast::AssignmentOperator::Multiply:
+                opcode = IROpcode::Mul;
+                break;
+
+            case ast::AssignmentOperator::Divide:
+                opcode = is_signed ?
+                    IROpcode::SDiv : IROpcode::UDiv;
+                break;
+
+            case ast::AssignmentOperator::Remainder:
+                opcode = is_signed ?
+                    IROpcode::SRem : IROpcode::URem;
+                break;
+
+            case ast::AssignmentOperator::BitAnd:
+                opcode = IROpcode::And;
+                break;
+
+            case ast::AssignmentOperator::BitOr:
+                opcode = IROpcode::Or;
+                break;
+
+            case ast::AssignmentOperator::BitXor:
+                opcode = IROpcode::Xor;
+                break;
+
+            case ast::AssignmentOperator::ShiftLeft:
+                opcode = IROpcode::Shl;
+                break;
+
+            case ast::AssignmentOperator::ShiftRight:
+                opcode = is_signed ?
+                    IROpcode::AShr : IROpcode::LShr;
+                break;
+
+            default:
+                throw std::runtime_error("generateAssignment");
+        }
+
+        // 生成复合运算
+        IRValue value = context.builder.createBinary(
+            opcode,
+            old_value.value,
+            right_value
+        );
+
+        // 写回原来的地址
+        emitWrite(
+            place.place,
+            value,
+            context
+        );
+
+        // 赋值表达式结果是 Unit
+        return IRResult();
     }
 
 
@@ -1025,6 +1147,7 @@ namespace rx::ir{
         }
     }
 
+    
 
     bool isPlaceExpression(const ast::Expr& expr) {//是否可以存储
 
@@ -1106,11 +1229,12 @@ namespace rx::ir{
             }
 
             semantic::Type base_type = info_.expr_types.at(field.base->node_id);
+            std::size_t derefs = info_.access_adjustments.at(expr.node_id).base_derefs;
 
             IRValue base_address;
 
             // 直接访问结构体
-            if (base_type.isStruct()) {
+            if (derefs == 0) {
 
                 if (isPlaceExpression(*field.base)) {
 
@@ -1169,25 +1293,14 @@ namespace rx::ir{
 
                 base_address = base.value;
 
-                while (!base_type.isStruct()) {
-
-                    if ((!base_type.isReference() &&
-                        !base_type.isBox()) ||
-                        !base_type.inner) {
-                        throw std::runtime_error("emitPlace");
-                    }
-
-                    // 如果内部还是指针类型，需要读取内层指针
-                    if (base_type.inner->isReference() ||
-                        base_type.inner->isBox()) {
-
+                for (std::size_t i = 0; i < derefs; ++i) {
+                    base_type = *base_type.inner;
+                    if (i + 1 < derefs) {
                         base_address = context.builder.createLoad(
-                            lowerType(*base_type.inner),
+                            lowerType(base_type),
                             base_address
                         );
                     }
-
-                    base_type = *base_type.inner;
                 }
             }
 
@@ -1256,11 +1369,16 @@ namespace rx::ir{
             }
 
             semantic::Type base_type = info_.expr_types.at(index_expr.base->node_id);
+            const semantic::AccessAdjustments& adjustments = info_.access_adjustments.at(expr.node_id);
+            std::size_t derefs = adjustments.base_derefs;
+            if (adjustments.is_vec) {
+                throw std::runtime_error("emitPlace");
+            }
 
             IRValue base_address;
 
             // 直接访问数组
-            if (base_type.isArray()) {
+            if (derefs == 0) {
 
                 if (isPlaceExpression(*index_expr.base)) {
 
@@ -1320,24 +1438,14 @@ namespace rx::ir{
 
                 base_address = base.value;
 
-                while (!base_type.isArray()) {
-
-                    if ((!base_type.isReference() &&
-                        !base_type.isBox()) ||
-                        !base_type.inner) {
-                        throw std::runtime_error("emitPlace");
-                    }
-
-                    if (base_type.inner->isReference() ||
-                        base_type.inner->isBox()) {
-
+                for (std::size_t i = 0; i < derefs; ++i) {
+                    base_type = *base_type.inner;
+                    if (i + 1 < derefs) {
                         base_address = context.builder.createLoad(
-                            lowerType(*base_type.inner),
+                            lowerType(base_type),
                             base_address
                         );
                     }
-
-                    base_type = *base_type.inner;
                 }
             }
 
@@ -1406,9 +1514,6 @@ namespace rx::ir{
         const IRValue& value,
         FunctionContext& context
     ) {
-        if (place.address.type.kind != IRTypeKind::Pointer || place.type.kind == IRTypeKind::Void || !sameIRType(place.type, value.type)) {
-            throw std::runtime_error("emitWrite");
-        }
         context.builder.createStore(
             value,
             place.address
@@ -1440,10 +1545,6 @@ namespace rx::ir{
         }
 
         if (type.isReference()) {
-            if (type.mutable_reference) {
-                throw std::runtime_error("emitClone");
-            }
-
             result.has_value = true;
             result.value = value;
             return result;
@@ -1451,10 +1552,6 @@ namespace rx::ir{
 
         // 数组,逐个 Clone 元素
         if (type.isArray()) {
-
-            if (!type.inner) {
-                throw std::runtime_error("emitClone");
-            }
             IRType element_type = lowerType(*type.inner);
             if (element_type.kind == IRTypeKind::Void) {
                 throw std::runtime_error("emitClone");
@@ -1543,16 +1640,14 @@ namespace rx::ir{
                 throw std::runtime_error("emitClone");
             }
 
-            IRValue source_address =
-                context.builder.createAlloca(ir_type);
+            IRValue source_address = context.builder.createAlloca(ir_type);
 
             context.builder.createStore(
                 value,
                 source_address
             );
 
-            IRValue target_address =
-                context.builder.createAlloca(ir_type);
+            IRValue target_address = context.builder.createAlloca(ir_type);
 
             IRValue zero;
             zero.kind = IRValueKind::IntegerConstant;
