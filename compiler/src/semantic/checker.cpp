@@ -7,6 +7,279 @@
 
 namespace rx::semantic {
 
+    static std::size_t getTypeBitWidth(const Type& type) {
+        if (type.isBool()) return 1;
+        if (type.kind == TypeKind::I32 || type.kind == TypeKind::U32) return 32;
+        if (type.kind == TypeKind::ISize || type.kind == TypeKind::USize) {
+            return sizeof(std::size_t) * 8;
+        }
+        return 0;
+    }
+
+    void Checker::saveFunctionInfo(
+        const std::shared_ptr<ast::FunctionItem>& function,
+        const std::string& self_type
+    ) {
+        if (!function || info_.symbols.hasFunction(function->node_id)) return;
+
+        FunctionInfo function_info;
+        function_info.id = next_function_id_++;
+        function_info.declaration_node = function->node_id;
+        function_info.name = function->name;
+        function_info.return_type = function->return_type
+            ? resolveType(function->return_type, self_type)
+            : Type::makeUnit();
+
+        if (!self_type.empty() && info_.symbols.hasStruct(self_type)) {
+            function_info.owner_struct_id = info_.symbols.getStructIdByName(self_type);
+        }
+
+        if (function->receiver) {
+            function_info.has_receiver = true;
+            function_info.receiver_kind = function->receiver->kind;
+            Type receiver_type = Type::makeStruct(self_type);
+
+            if (function->receiver->kind == ast::ReceiverKind::SharedReference) {
+                receiver_type = Type::makeReference(receiver_type, false);
+            }
+            else if (function->receiver->kind == ast::ReceiverKind::MutableReference) {
+                receiver_type = Type::makeReference(receiver_type, true);
+            }
+
+            function_info.receiver_type = receiver_type;
+            function_info.parameter_types.push_back(receiver_type);
+        }
+
+        for (const auto& parameter : function->parameters) {
+            if (!parameter || !parameter->type) {
+                function_info.parameter_types.push_back(Type::makeError());
+                continue;
+            }
+
+            function_info.parameter_types.push_back(
+                resolveType(parameter->type, self_type)
+            );
+        }
+
+        info_.symbols.setFunction(function_info);
+    }
+
+    void Checker::saveConstantInfo(
+        const std::shared_ptr<ast::ConstantItem>& constant,
+        const std::string& self_type,
+        ConstEvaluator& evaluator
+    ) {
+        if (!constant || info_.symbols.hasConstant(constant->node_id)) return;
+
+        ConstantInfo constant_info;
+        constant_info.id = next_constant_id_++;
+        constant_info.declaration_node = constant->node_id;
+        constant_info.name = constant->name;
+        constant_info.type = constant->type
+            ? resolveType(constant->type, self_type)
+            : Type::makeError();
+
+        if (!self_type.empty() && info_.symbols.hasStruct(self_type)) {
+            constant_info.owner_struct_id = info_.symbols.getStructIdByName(self_type);
+        }
+
+        ConstValue value;
+        if (evaluator.evaluateConstant(constant, value, self_type)) {
+            constant_info.value = value;
+            constant_info.has_value = true;
+        }
+
+        info_.symbols.setConstant(constant_info);
+    }
+
+    void Checker::saveAdjustment(
+        NodeId owner,
+        NodeId expression,
+        AdjustmentRole role,
+        std::size_t index,
+        const Type& source,
+        const Type& target
+    ) {
+        if (source.isError() || target.isError() || source.isNever() || source == target) {
+            return;
+        }
+
+        AdjustmentPlan plan;
+        plan.expression_node = expression;
+        plan.role = role;
+        plan.index = index;
+        plan.source_type = source;
+        plan.target_type = target;
+
+        if (source.isReference() && target.isReference() &&
+            source.inner && target.inner) {
+            Type current = source;
+
+            while (current.inner && *current.inner != *target.inner) {
+                Type next;
+                if (current.inner->isReference() && current.inner->inner) {
+                    next = Type::makeReference(
+                        *current.inner->inner,
+                        current.mutable_reference
+                    );
+                }
+                else if (current.inner->isBox() && current.inner->inner) {
+                    next = Type::makeReference(
+                        *current.inner->inner,
+                        current.mutable_reference
+                    );
+                }
+                else {
+                    break;
+                }
+
+                plan.steps.push_back(AdjustmentStep{
+                    AdjustmentKind::Deref, current, next
+                });
+                current = next;
+            }
+
+            if (current.inner && target.inner &&
+                *current.inner == *target.inner &&
+                current.mutable_reference && !target.mutable_reference) {
+                plan.steps.push_back(AdjustmentStep{
+                    AdjustmentKind::MutToShared, current, target
+                });
+            }
+        }
+        else {
+            Type current = source;
+
+            while (current != target) {
+                Type next;
+                if (current.isReference() && current.inner) {
+                    next = *current.inner;
+                }
+                else if (current.isBox() && current.inner) {
+                    next = *current.inner;
+                }
+                else {
+                    break;
+                }
+
+                plan.steps.push_back(AdjustmentStep{
+                    AdjustmentKind::Deref, current, next
+                });
+                current = next;
+            }
+        }
+
+        if (!plan.steps.empty()) {
+            info_.adjustments.setPlan(owner, plan);
+        }
+    }
+
+    void Checker::saveDereferenceAdjustment(
+        NodeId owner,
+        NodeId expression,
+        AdjustmentRole role,
+        const Type& source,
+        const Type& target
+    ) {
+        if (source.isError() || target.isError() || source.isNever() || source == target) {
+            return;
+        }
+
+        AdjustmentPlan plan;
+        plan.expression_node = expression;
+        plan.role = role;
+        plan.source_type = source;
+        plan.target_type = target;
+
+        Type current = source;
+        while (current != target) {
+            Type next;
+            if (current.isReference() && current.inner) {
+                next = *current.inner;
+            }
+            else if (current.isBox() && current.inner) {
+                next = *current.inner;
+            }
+            else {
+                break;
+            }
+
+            plan.steps.push_back(AdjustmentStep{
+                AdjustmentKind::Deref, current, next
+            });
+            current = next;
+        }
+
+        if (!plan.steps.empty() && current == target) {
+            info_.adjustments.setPlan(owner, plan);
+        }
+    }
+
+    void Checker::saveMethodReceiverAdjustment(
+        NodeId owner,
+        NodeId expression,
+        const Type& source,
+        const Type& target
+    ) {
+        if (source.isError() || target.isError() || source.isNever() || source == target) {
+            return;
+        }
+
+        AdjustmentPlan plan;
+        plan.expression_node = expression;
+        plan.role = AdjustmentRole::MethodReceiver;
+        plan.source_type = source;
+        plan.target_type = target;
+
+        if (source.isReference() && target.isReference() &&
+            source.inner && target.inner &&
+            *source.inner == *target.inner &&
+            source.mutable_reference && !target.mutable_reference) {
+            plan.steps.push_back(AdjustmentStep{
+                AdjustmentKind::MutToShared, source, target
+            });
+            info_.adjustments.setPlan(owner, plan);
+            return;
+        }
+
+        Type target_base = target;
+        bool needs_borrow = target.isReference() && target.inner;
+        if (needs_borrow) target_base = *target.inner;
+
+        Type current = source;
+        while (current != target_base) {
+            Type next;
+            if (current.isReference() && current.inner) {
+                next = *current.inner;
+            }
+            else if (current.isBox() && current.inner) {
+                next = *current.inner;
+            }
+            else {
+                break;
+            }
+
+            plan.steps.push_back(AdjustmentStep{
+                AdjustmentKind::Deref, current, next
+            });
+            current = next;
+        }
+
+        if (current != target_base) return;
+
+        if (needs_borrow) {
+            plan.steps.push_back(AdjustmentStep{
+                target.mutable_reference ? AdjustmentKind::BorrowMutable
+                                         : AdjustmentKind::BorrowShared,
+                current,
+                target
+            });
+        }
+
+        if (!plan.steps.empty()) {
+            info_.adjustments.setPlan(owner, plan);
+        }
+    }
 
     // 整个函数检查阶段的入口
     bool Checker::checkProgram(
@@ -14,6 +287,10 @@ namespace rx::semantic {
     ) {
         info_ = SemanticInfo();
         next_binding_id_ = 0;
+        next_function_id_ = 0;
+        next_struct_id_ = 0;
+        next_constant_id_ = 0;
+        next_loop_id_ = 0;
 
         if (!program) {
             return false;
@@ -36,8 +313,51 @@ namespace rx::semantic {
             return false;
         }
 
-        // 检查所有全局常量
+        // 提前保存结构体编号，供函数和常量关联
+        for (const auto& item : program->items) {
+            auto structure = std::dynamic_pointer_cast<ast::StructItem>(item);
+            if (!structure) continue;
+
+            StructInfo struct_info;
+            struct_info.id = next_struct_id_++;
+            struct_info.declaration_node = structure->node_id;
+            struct_info.name = structure->name;
+            info_.symbols.setStruct(struct_info);
+        }
+
+        // 提前保存函数签名和常量信息，保证前向引用也能找到编号
         ConstEvaluator evaluator;
+        for (const auto& item : program->items) {
+            if (auto function = std::dynamic_pointer_cast<ast::FunctionItem>(item)) {
+                saveFunctionInfo(function, "");
+            }
+            else if (auto constant = std::dynamic_pointer_cast<ast::ConstantItem>(item)) {
+                saveConstantInfo(constant, "", evaluator);
+            }
+            else if (auto implementation = std::dynamic_pointer_cast<ast::ImplItem>(item)) {
+                Type owner_type = resolveType(implementation->target_type);
+                if (!owner_type.isStruct()) continue;
+
+                for (const auto& associated_item : implementation->items) {
+                    if (!associated_item) continue;
+
+                    auto function = std::get_if<std::shared_ptr<ast::FunctionItem>>(
+                        &associated_item->value
+                    );
+                    if (function) {
+                        saveFunctionInfo(*function, owner_type.struct_name);
+                        continue;
+                    }
+
+                    auto constant = std::get_if<std::shared_ptr<ast::ConstantItem>>(
+                        &associated_item->value
+                    );
+                    if (constant) {
+                        saveConstantInfo(*constant, owner_type.struct_name, evaluator);
+                    }
+                }
+            }
+        }
 
         for (const auto& item : program->items) {
 
@@ -146,6 +466,8 @@ namespace rx::semantic {
             }
 
             StructInfo struct_info;
+            struct_info.id = info_.symbols.getStructId(structure->node_id);
+            struct_info.declaration_node = structure->node_id;
             struct_info.name = structure->name;
 
             for (std::size_t i = 0; i < structure->fields.size(); ++i) {
@@ -162,6 +484,7 @@ namespace rx::semantic {
                 }
 
                 StructFieldInfo field_info;
+                field_info.declaration_node = field->node_id;
                 field_info.name = field->name;
                 field_info.type = field_type;
                 field_info.index = i;
@@ -169,7 +492,7 @@ namespace rx::semantic {
                 struct_info.fields.push_back(field_info);
             }
 
-            info_.structs[structure->node_id] = struct_info;
+            info_.symbols.setStruct(struct_info);
         }
 
         // 检查函数体
@@ -215,17 +538,24 @@ namespace rx::semantic {
             return false;
         }
 
+        if (!info_.symbols.hasFunction(function->node_id)) {
+            return false;
+        }
+
+        FunctionInfo function_info = info_.symbols.getFunctionByNode(function->node_id);
+        function_info.return_type = return_type;
+        function_info.parameter_bindings.clear();
+        function_info.parameter_types.clear();
+
+        if (!self_type.empty()) {
+            function_info.owner_struct_id = info_.symbols.getStructIdByName(self_type);
+        }
+
         // 创建函数作用域
         Scope function_scope;
 
-        FunctionInfo function_info;
-
-        function_info.return_type = return_type;
-        function_info.owner_type = self_type;
-
         // 处理self接收者
         if (function->receiver) {
-
             Type receiver_type = Type::makeStruct(self_type);
             bool mutable_binding = false;
 
@@ -238,25 +568,32 @@ namespace rx::semantic {
                     break;
 
                 case ast::ReceiverKind::SharedReference:
-                    receiver_type = Type::makeReference(
-                        receiver_type,
-                        false
-                    );
+                    receiver_type = Type::makeReference(receiver_type, false);
                     break;
 
                 case ast::ReceiverKind::MutableReference:
-                    receiver_type = Type::makeReference(
-                        receiver_type,
-                        true
-                    );
+                    receiver_type = Type::makeReference(receiver_type, true);
                     break;
             }
 
-            // 为self分配唯一编号，同时记录参数，self为列表中首个元素
-            BindingId binding_id = next_binding_id_++;
-            info_.bindings[function->receiver->node_id] = binding_id;
+            BindingId binding_id = info_.symbols.hasBinding(function->receiver->node_id)
+                ? info_.symbols.getBindingId(function->receiver->node_id)
+                : next_binding_id_++;
 
-            info_.binding_types[binding_id] = receiver_type;
+            BindingInfo binding_info;
+            binding_info.id = binding_id;
+            binding_info.declaration_node = function->receiver->node_id;
+            binding_info.name = "self";
+            binding_info.type = receiver_type;
+            binding_info.owner_function = function_info.id;
+            binding_info.kind = BindingKind::Receiver;
+            binding_info.mutable_binding = mutable_binding;
+            info_.symbols.setBinding(function->receiver->node_id, binding_info);
+
+            function_info.receiver_type = receiver_type;
+            function_info.has_receiver = true;
+            function_info.receiver_kind = function->receiver->kind;
+            function_info.parameter_types.push_back(receiver_type);
             function_info.parameter_bindings.push_back(binding_id);
 
             function_scope.define(
@@ -271,9 +608,7 @@ namespace rx::semantic {
 
         // 处理普通参数
         for (const auto& parameter : function->parameters) {
-
-            if (!parameter || !parameter->type ||
-                parameter->name.empty()) {
+            if (!parameter || !parameter->type || parameter->name.empty()) {
                 return false;
             }
 
@@ -291,11 +626,21 @@ namespace rx::semantic {
                 return false;
             }
 
-            // 为参数分配唯一编号，同时记录参数
-            BindingId binding_id = next_binding_id_++;
-            info_.bindings[parameter->node_id] = binding_id;
+            BindingId binding_id = info_.symbols.hasBinding(parameter->node_id)
+                ? info_.symbols.getBindingId(parameter->node_id)
+                : next_binding_id_++;
 
-            info_.binding_types[binding_id] = parameter_type;
+            BindingInfo binding_info;
+            binding_info.id = binding_id;
+            binding_info.declaration_node = parameter->node_id;
+            binding_info.name = parameter->name;
+            binding_info.type = parameter_type;
+            binding_info.owner_function = function_info.id;
+            binding_info.kind = BindingKind::Parameter;
+            binding_info.mutable_binding = parameter->mutable_binding;
+            info_.symbols.setBinding(parameter->node_id, binding_info);
+
+            function_info.parameter_types.push_back(parameter_type);
             function_info.parameter_bindings.push_back(binding_id);
 
             // 将参数加入函数作用域
@@ -311,12 +656,12 @@ namespace rx::semantic {
 
         // 创建当前函数的检查上下文
         CheckContext context;
-
         context.return_type = return_type;
         context.self_type = self_type;
+        context.function_id = function_info.id;
 
-        info_.functions[function->node_id] = function_info;
-        
+        info_.symbols.setFunction(function_info);
+
         // 检查函数体
         ExprResult body_result = checkBlock(
             function->body,
@@ -336,7 +681,6 @@ namespace rx::semantic {
 
         return true;
     }
-
 
     ExprResult Checker::checkBlock(
         const std::shared_ptr<ast::Block>& block,
@@ -390,6 +734,16 @@ namespace rx::semantic {
             // 即使前面的语句已经发散，tail仍必须符合预期类型
             if (expected_type && !canAssignment(tail_result.type, *expected_type)) {
                 return {Type::makeError()};
+            }
+            if (expected_type) {
+                saveAdjustment(
+                    block->node_id,
+                    block->tail->node_id,
+                    AdjustmentRole::BlockTail,
+                    0,
+                    tail_result.type,
+                    *expected_type
+                );
             }
             
             // 前面的语句已经发散，或者tail本身发散
@@ -466,6 +820,14 @@ namespace rx::semantic {
                     if (!canAssignment(initializer.type, variable_type)) {
                         return {Type::makeError()};
                     }
+                    saveAdjustment(
+                        let->node_id,
+                        let->initializer->node_id,
+                        AdjustmentRole::LetInitializer,
+                        0,
+                        initializer.type,
+                        variable_type
+                    );
                 }
                 else {
                     // 没有显式类型，通过初始化值推断
@@ -485,13 +847,20 @@ namespace rx::semantic {
                 return {Type::makeError()};
             }
 
-            // 为当前变量分配唯一编号
-            BindingId binding_id = next_binding_id_++;
+            // 为当前变量分配编号并保存完整绑定信息
+            BindingId binding_id = info_.symbols.hasBinding(let->node_id)
+                ? info_.symbols.getBindingId(let->node_id)
+                : next_binding_id_++;
 
-            // 保存变量的语义类型
-            info_.binding_types[binding_id] = variable_type;
-
-            info_.bindings[let->node_id] = binding_id;
+            BindingInfo binding_info;
+            binding_info.id = binding_id;
+            binding_info.declaration_node = let->node_id;
+            binding_info.name = let->name;
+            binding_info.type = variable_type;
+            binding_info.owner_function = context.function_id;
+            binding_info.kind = BindingKind::Local;
+            binding_info.mutable_binding = let->mutable_binding;
+            info_.symbols.setBinding(let->node_id, binding_info);
 
             
 
@@ -563,9 +932,27 @@ namespace rx::semantic {
             expected_type
         );
 
-        // 保存表达式的类型
+        // 保存表达式检查后的类型、值类别和可变性
         if (expr && !result.type.isError()) {
-            info_.expr_types[expr->node_id] = result.type;
+            ExprInfo expression_info;
+            expression_info.type = result.type;
+            expression_info.mutable_place = result.is_mutable;
+            expression_info.mutable_access_blocked = result.mutable_access_blocked;
+
+            if (result.type.isNever()) {
+                expression_info.value_kind = ExprValueKind::Never;
+            }
+            else if (result.type.isUnit()) {
+                expression_info.value_kind = ExprValueKind::Unit;
+            }
+            else if (result.is_assignable) {
+                expression_info.value_kind = ExprValueKind::Place;
+            }
+            else {
+                expression_info.value_kind = ExprValueKind::Value;
+            }
+
+            info_.expressions.set(expr->node_id, expression_info);
         }
 
         return result;
@@ -743,66 +1130,97 @@ namespace rx::semantic {
             return {Type::makeError()};
         }
 
-        ExprResult operand = checkExpr(expr->operand,scope,context);
+        ExprResult operand = checkExpr(expr->operand, scope, context);
         if (operand.type.isError()) {
             return {Type::makeError()};
         }
 
         switch (expr->op) {
-
             case ast::UnaryOperator::Negate: {
-
                 Type type;
-
-                // 支持有符号整数，以及一层共享引用
                 if (!getIntegerOperandType(operand.type, type)) {
                     return {Type::makeError()};
                 }
-
                 if (!type.isSignedInteger()) {
                     return {Type::makeError()};
                 }
+
+                saveDereferenceAdjustment(expr->node_id, expr->operand->node_id,
+                    AdjustmentRole::UnaryOperand, operand.type, type);
+
+                UnaryInfo info;
+                info.op = expr->op;
+                info.operand_type = operand.type;
+                info.operation_type = type;
+                info.result_type = type;
+                info.is_signed = true;
+                info_.operations.setUnary(expr->node_id, info);
 
                 return {type, false, false};
             }
 
             case ast::UnaryOperator::Not: {
-                //bool int，以及引用
+                Type type;
                 if (operand.type.isBool() || operand.type.isInteger()) {
-
-                    return {operand.type, false, false };
+                    type = operand.type;
                 }
-
-                // 也允许 &bool 或 &integer
-                if (operand.type.isReference() &&
+                else if (operand.type.isReference() &&
                     !operand.type.mutable_reference &&
                     operand.type.inner &&
-                    (operand.type.inner->isBool() ||
-                    operand.type.inner->isInteger())) {
-
-                    return { *operand.type.inner, false, false};
+                    (operand.type.inner->isBool() || operand.type.inner->isInteger())) {
+                    type = *operand.type.inner;
+                    saveDereferenceAdjustment(expr->node_id, expr->operand->node_id,
+                        AdjustmentRole::UnaryOperand, operand.type, type);
+                }
+                else {
+                    return {Type::makeError()};
                 }
 
-                return {Type::makeError()};
+                UnaryInfo info;
+                info.op = expr->op;
+                info.operand_type = operand.type;
+                info.operation_type = type;
+                info.result_type = type;
+                info.is_signed = type.isSignedInteger();
+                info_.operations.setUnary(expr->node_id, info);
+
+                return {type, false, false};
             }
 
             case ast::UnaryOperator::Dereference: {
-                // 可以解引用
                 if (operand.type.isReference() && operand.type.inner) {
-
                     bool blocked = operand.mutable_access_blocked || !operand.type.mutable_reference;
+                    Type result_type = *operand.type.inner;
+
+                    UnaryInfo info;
+                    info.op = expr->op;
+                    info.operand_type = operand.type;
+                    info.operation_type = operand.type;
+                    info.result_type = result_type;
+                    info.result_is_place = true;
+                    info_.operations.setUnary(expr->node_id, info);
+
                     return {
-                        *operand.type.inner,
+                        result_type,
                         true,
                         operand.type.mutable_reference && !operand.mutable_access_blocked,
                         blocked
                     };
                 }
 
-                // Box也可以解引用成内部类型
                 if (operand.type.isBox() && operand.type.inner) {
+                    Type result_type = *operand.type.inner;
+
+                    UnaryInfo info;
+                    info.op = expr->op;
+                    info.operand_type = operand.type;
+                    info.operation_type = operand.type;
+                    info.result_type = result_type;
+                    info.result_is_place = true;
+                    info_.operations.setUnary(expr->node_id, info);
+
                     return {
-                        *operand.type.inner,
+                        result_type,
                         true,
                         operand.is_mutable && !operand.mutable_access_blocked,
                         operand.mutable_access_blocked
@@ -813,35 +1231,38 @@ namespace rx::semantic {
             }
 
             case ast::UnaryOperator::BorrowShared: {
-                return {
-                    Type::makeReference(operand.type, false),
-                    false,
-                    false
-                };
+                Type result_type = Type::makeReference(operand.type, false);
+
+                UnaryInfo info;
+                info.op = expr->op;
+                info.operand_type = operand.type;
+                info.operation_type = operand.type;
+                info.result_type = result_type;
+                info_.operations.setUnary(expr->node_id, info);
+
+                return {result_type, false, false};
             }
 
             case ast::UnaryOperator::BorrowMutable: {
-                // 如果本来就是一个 place，则必须可修改
                 if (operand.is_assignable && !operand.is_mutable) {
-
                     return {Type::makeError()};
                 }
 
-                // value expression可以通过临时值被借用
-                return {
-                    Type::makeReference(
-                        operand.type,
-                        true
-                    ),
-                    false,
-                    false
-                };
+                Type result_type = Type::makeReference(operand.type, true);
+
+                UnaryInfo info;
+                info.op = expr->op;
+                info.operand_type = operand.type;
+                info.operation_type = operand.type;
+                info.result_type = result_type;
+                info_.operations.setUnary(expr->node_id, info);
+
+                return {result_type, false, false};
             }
         }
 
         return {Type::makeError()};
     }
-
 
     // 获取整数或 bool 的实际类型，允许一层共享引用 &T。
     bool Checker::getScalarOperandType(
@@ -970,13 +1391,11 @@ namespace rx::semantic {
         }
 
         switch (expr->op) {
-
             case ast::BinaryOperator::Add:
             case ast::BinaryOperator::Subtract:
             case ast::BinaryOperator::Multiply:
             case ast::BinaryOperator::Divide:
             case ast::BinaryOperator::Remainder: {
-                // 只接受整数或一层共享引用 &整数
                 Type left_type;
                 Type right_type;
 
@@ -984,11 +1403,24 @@ namespace rx::semantic {
                     !getIntegerOperandType(right.type, right_type)) {
                     return {Type::makeError()};
                 }
-
-                // 两侧必须是相同的整数类型
                 if (left_type != right_type) {
                     return {Type::makeError()};
                 }
+
+                saveDereferenceAdjustment(expr->node_id, expr->left->node_id,
+                    AdjustmentRole::BinaryLeft, left.type, left_type);
+                saveDereferenceAdjustment(expr->node_id, expr->right->node_id,
+                    AdjustmentRole::BinaryRight, right.type, right_type);
+
+                BinaryInfo info;
+                info.op = expr->op;
+                info.left_type = left.type;
+                info.right_type = right.type;
+                info.operation_type = left_type;
+                info.result_type = left_type;
+                info.is_signed = left_type.isSignedInteger();
+                info.has_signedness = true;
+                info_.operations.setBinary(expr->node_id, info);
 
                 return {left_type, false, false};
             }
@@ -996,7 +1428,6 @@ namespace rx::semantic {
             case ast::BinaryOperator::BitAnd:
             case ast::BinaryOperator::BitOr:
             case ast::BinaryOperator::BitXor: {
-                // 允许整数或bool本身，或者一层共享引用 &T，但不允许& mut
                 Type left_type;
                 Type right_type;
 
@@ -1004,11 +1435,24 @@ namespace rx::semantic {
                     !getScalarOperandType(right.type, right_type)) {
                     return {Type::makeError()};
                 }
-
-                // 两侧必须是相同的整数或 bool 类型
                 if (left_type != right_type) {
                     return {Type::makeError()};
                 }
+
+                saveDereferenceAdjustment(expr->node_id, expr->left->node_id,
+                    AdjustmentRole::BinaryLeft, left.type, left_type);
+                saveDereferenceAdjustment(expr->node_id, expr->right->node_id,
+                    AdjustmentRole::BinaryRight, right.type, right_type);
+
+                BinaryInfo info;
+                info.op = expr->op;
+                info.left_type = left.type;
+                info.right_type = right.type;
+                info.operation_type = left_type;
+                info.result_type = left_type;
+                info.is_signed = left_type.isSignedInteger();
+                info.has_signedness = left_type.isInteger();
+                info_.operations.setBinary(expr->node_id, info);
 
                 return {left_type, false, false};
             }
@@ -1023,33 +1467,67 @@ namespace rx::semantic {
                     return {Type::makeError()};
                 }
 
-                // 两侧都必须是整数，但类型可以不同
+                saveDereferenceAdjustment(expr->node_id, expr->left->node_id,
+                    AdjustmentRole::BinaryLeft, left.type, left_type);
+                saveDereferenceAdjustment(expr->node_id, expr->right->node_id,
+                    AdjustmentRole::BinaryRight, right.type, right_type);
+
+                BinaryInfo info;
+                info.op = expr->op;
+                info.left_type = left.type;
+                info.right_type = right.type;
+                info.operation_type = left_type;
+                info.result_type = left_type;
+                info.is_signed = left_type.isSignedInteger();
+                info.has_signedness = true;
+                info_.operations.setBinary(expr->node_id, info);
+
                 return {left_type, false, false};
             }
 
             case ast::BinaryOperator::LogicalAnd:
             case ast::BinaryOperator::LogicalOr: {
-                // 必须是 bool 本身，不接受引用
                 if (!left.type.isBool() || !right.type.isBool()) {
                     return {Type::makeError()};
                 }
+
+                BinaryInfo info;
+                info.op = expr->op;
+                info.left_type = left.type;
+                info.right_type = right.type;
+                info.operation_type = Type::makeBool();
+                info.result_type = Type::makeBool();
+                info.is_short_circuit = true;
+                info_.operations.setBinary(expr->node_id, info);
 
                 return {Type::makeBool(), false, false};
             }
 
             case ast::BinaryOperator::Equal:
             case ast::BinaryOperator::NotEqual: {
-
                 if (left.type != right.type) {
                     return {Type::makeError()};
                 }
-
-                // 判断类型是否实现 PartialEq，与eq有关
-                // 结构体必须显式derive PartialEq
                 if (!hasPartialEq(left.type)) {
                     return {Type::makeError()};
                 }
 
+                BinaryInfo info;
+                info.op = expr->op;
+                info.left_type = left.type;
+                info.right_type = right.type;
+                info.operation_type = left.type;
+                info.result_type = Type::makeBool();
+
+                Type equality_type = left.type;
+                while (equality_type.isReference() && equality_type.inner) {
+                    equality_type = *equality_type.inner;
+                }
+                if (equality_type.isStruct()) {
+                    info.equality_kind = EqualityKind::DerivedPartialEq;
+                }
+
+                info_.operations.setBinary(expr->node_id, info);
                 return {Type::makeBool(), false, false};
             }
 
@@ -1057,11 +1535,33 @@ namespace rx::semantic {
             case ast::BinaryOperator::LessEqual:
             case ast::BinaryOperator::Greater:
             case ast::BinaryOperator::GreaterEqual: {
-
-                // 判断类型本身或引用指向的最终类型是否为支持大小比较的整数/bool
                 if (!canCompareOrder(left.type, right.type)) {
                     return {Type::makeError()};
                 }
+
+                Type operation_type = left.type;
+                while (operation_type.isReference() && operation_type.inner) {
+                    operation_type = *operation_type.inner;
+                }
+                Type right_type = right.type;
+                while (right_type.isReference() && right_type.inner) {
+                    right_type = *right_type.inner;
+                }
+
+                saveDereferenceAdjustment(expr->node_id, expr->left->node_id,
+                    AdjustmentRole::BinaryLeft, left.type, operation_type);
+                saveDereferenceAdjustment(expr->node_id, expr->right->node_id,
+                    AdjustmentRole::BinaryRight, right.type, right_type);
+
+                BinaryInfo info;
+                info.op = expr->op;
+                info.left_type = left.type;
+                info.right_type = right.type;
+                info.operation_type = operation_type;
+                info.result_type = Type::makeBool();
+                info.is_signed = operation_type.isSignedInteger();
+                info.has_signedness = operation_type.isInteger();
+                info_.operations.setBinary(expr->node_id, info);
 
                 return {Type::makeBool(), false, false};
             }
@@ -1080,31 +1580,19 @@ namespace rx::semantic {
         }
 
         // 检查左侧
-        ExprResult place = checkExpr(
-            expr->place,
-            scope,
-            context
-        );
-
+        ExprResult place = checkExpr(expr->place, scope, context);
         if (place.type.isError() || !place.is_assignable || !place.is_mutable) {
             return {Type::makeError()};
         }
 
         // 检查右侧
         const Type* expected_value_type = nullptr;
-        
-
-        // 除了左右移位，这个赋值都应该类型相同
-        if (expr->op != ast::AssignmentOperator::ShiftLeft && expr->op != ast::AssignmentOperator::ShiftRight) {
+        if (expr->op != ast::AssignmentOperator::ShiftLeft &&
+            expr->op != ast::AssignmentOperator::ShiftRight) {
             expected_value_type = &place.type;
         }
 
-        ExprResult value = checkExpr(
-            expr->value,
-            scope,
-            context,
-            expected_value_type
-        );
+        ExprResult value = checkExpr(expr->value, scope, context, expected_value_type);
 
         if (value.mutable_access_blocked &&
             place.type.isReference() &&
@@ -1117,17 +1605,24 @@ namespace rx::semantic {
         }
 
         switch (expr->op) {
-            // 普通赋值
             case ast::AssignmentOperator::Assign: {
-
                 if (!canAssignment(value.type, place.type)) {
                     return {Type::makeError()};
                 }
 
+                saveAdjustment(expr->node_id, expr->value->node_id,
+                    AdjustmentRole::AssignmentValue, 0, value.type, place.type);
+
+                AssignmentInfo info;
+                info.op = expr->op;
+                info.place_type = place.type;
+                info.value_type = value.type;
+                info.operation_type = place.type;
+                info_.operations.setAssignment(expr->node_id, info);
+
                 return {Type::makeUnit(), false, false};
             }
 
-            // 算术复合赋值
             case ast::AssignmentOperator::Add:
             case ast::AssignmentOperator::Subtract:
             case ast::AssignmentOperator::Multiply:
@@ -1137,26 +1632,43 @@ namespace rx::semantic {
                     return {Type::makeError()};
                 }
 
-                // 右侧永不返回时，不会实际执行运算
                 if (value.type.isNever()) {
+                    AssignmentInfo info;
+                    info.op = expr->op;
+                    info.place_type = place.type;
+                    info.value_type = value.type;
+                    info.operation_type = place.type;
+                    info.is_compound = true;
+                    info.is_signed = place.type.isSignedInteger();
+                    info.has_signedness = true;
+                    info_.operations.setAssignment(expr->node_id, info);
                     return {Type::makeUnit(), false, false};
                 }
 
                 Type right_type;
-
                 if (!getIntegerOperandType(value.type, right_type)) {
                     return {Type::makeError()};
                 }
-
-                // 两侧必须是相同的整数类型
                 if (right_type != place.type) {
                     return {Type::makeError()};
                 }
 
+                saveDereferenceAdjustment(expr->node_id, expr->value->node_id,
+                    AdjustmentRole::AssignmentValue, value.type, right_type);
+
+                AssignmentInfo info;
+                info.op = expr->op;
+                info.place_type = place.type;
+                info.value_type = value.type;
+                info.operation_type = place.type;
+                info.is_compound = true;
+                info.is_signed = place.type.isSignedInteger();
+                info.has_signedness = true;
+                info_.operations.setAssignment(expr->node_id, info);
+
                 return {Type::makeUnit(), false, false};
             }
 
-            // 位运算复合赋值
             case ast::AssignmentOperator::BitAnd:
             case ast::AssignmentOperator::BitOr:
             case ast::AssignmentOperator::BitXor: {
@@ -1165,24 +1677,42 @@ namespace rx::semantic {
                 }
 
                 if (value.type.isNever()) {
+                    AssignmentInfo info;
+                    info.op = expr->op;
+                    info.place_type = place.type;
+                    info.value_type = value.type;
+                    info.operation_type = place.type;
+                    info.is_compound = true;
+                    info.is_signed = place.type.isSignedInteger();
+                    info.has_signedness = place.type.isInteger();
+                    info_.operations.setAssignment(expr->node_id, info);
                     return {Type::makeUnit(), false, false};
                 }
 
                 Type right_type;
-
                 if (!getScalarOperandType(value.type, right_type)) {
                     return {Type::makeError()};
                 }
-
-                // 两侧必须是相同的整数或bool类型
                 if (right_type != place.type) {
                     return {Type::makeError()};
                 }
 
+                saveDereferenceAdjustment(expr->node_id, expr->value->node_id,
+                    AdjustmentRole::AssignmentValue, value.type, right_type);
+
+                AssignmentInfo info;
+                info.op = expr->op;
+                info.place_type = place.type;
+                info.value_type = value.type;
+                info.operation_type = place.type;
+                info.is_compound = true;
+                info.is_signed = place.type.isSignedInteger();
+                info.has_signedness = place.type.isInteger();
+                info_.operations.setAssignment(expr->node_id, info);
+
                 return {Type::makeUnit(), false, false};
             }
 
-            // 移位复合赋值
             case ast::AssignmentOperator::ShiftLeft:
             case ast::AssignmentOperator::ShiftRight: {
                 if (!place.type.isInteger()) {
@@ -1190,16 +1720,36 @@ namespace rx::semantic {
                 }
 
                 if (value.type.isNever()) {
+                    AssignmentInfo info;
+                    info.op = expr->op;
+                    info.place_type = place.type;
+                    info.value_type = value.type;
+                    info.operation_type = place.type;
+                    info.is_compound = true;
+                    info.is_signed = place.type.isSignedInteger();
+                    info.has_signedness = true;
+                    info_.operations.setAssignment(expr->node_id, info);
                     return {Type::makeUnit(), false, false};
                 }
 
                 Type right_type;
-
                 if (!getIntegerOperandType(value.type, right_type)) {
                     return {Type::makeError()};
                 }
 
-                // 右侧必须是整数，但不要求与左侧同类型
+                saveDereferenceAdjustment(expr->node_id, expr->value->node_id,
+                    AdjustmentRole::AssignmentValue, value.type, right_type);
+
+                AssignmentInfo info;
+                info.op = expr->op;
+                info.place_type = place.type;
+                info.value_type = value.type;
+                info.operation_type = place.type;
+                info.is_compound = true;
+                info.is_signed = place.type.isSignedInteger();
+                info.has_signedness = true;
+                info_.operations.setAssignment(expr->node_id, info);
+
                 return {Type::makeUnit(), false, false};
             }
         }
@@ -1217,20 +1767,13 @@ namespace rx::semantic {
         }
 
         // 检查待转换的表达式
-        ExprResult value = checkExpr(
-            expr->value, scope, context
-        );
-
+        ExprResult value = checkExpr(expr->value, scope, context);
         if (value.type.isError()) {
             return {Type::makeError()};
         }
 
         // 解析目标类型
-        Type target_type = resolveType(
-            expr->target_type,
-            context.self_type
-        );
-
+        Type target_type = resolveType(expr->target_type, context.self_type);
         if (target_type.isError()) {
             return {Type::makeError()};
         }
@@ -1244,6 +1787,27 @@ namespace rx::semantic {
         if (!value.type.isInteger() && !value.type.isBool()) {
             return {Type::makeError()};
         }
+
+        std::size_t source_width = getTypeBitWidth(value.type);
+        std::size_t target_width = getTypeBitWidth(target_type);
+
+        CastInfo info;
+        info.source_type = value.type;
+        info.target_type = target_type;
+
+        if (source_width > target_width) {
+            info.kind = CastKind::Trunc;
+        }
+        else if (source_width < target_width) {
+            info.kind = value.type.isSignedInteger()
+                ? CastKind::SignExtend
+                : CastKind::ZeroExtend;
+        }
+        else {
+            info.kind = CastKind::NoOp;
+        }
+
+        info_.operations.setCast(expr->node_id, info);
 
         // 返回转换后的类型
         return {target_type, false, false};
@@ -1314,6 +1878,14 @@ namespace rx::semantic {
                 if (field_type.isError()) {
                     return {Type::makeError()};
                 }
+
+                saveDereferenceAdjustment(
+                    expr->node_id,
+                    expr->base->node_id,
+                    AdjustmentRole::FieldBase,
+                    base.type,
+                    current_type
+                );
 
                 return {
                     field_type,
@@ -1655,6 +2227,14 @@ namespace rx::semantic {
 
         Type element_type = *current_type.inner;
 
+        saveDereferenceAdjustment(
+            expr->node_id,
+            expr->base->node_id,
+            AdjustmentRole::IndexBase,
+            base.type,
+            current_type
+        );
+
         // Array索引继承修改权限
         if (current_type.isArray()) {
             return {
@@ -1700,6 +2280,7 @@ namespace rx::semantic {
         bool fasan = false;//判断是不是never类型
 
         std::vector<Type> previous_types;
+        std::vector<std::shared_ptr<ast::Expr>> previous_elements;
 
         const Type* expected_element = nullptr;
         if (expected_type && expected_type->isArray() && expected_type->inner) {
@@ -1763,6 +2344,7 @@ namespace rx::semantic {
             }
 
             previous_types.push_back(result.type);
+            previous_elements.push_back(element);
         }
 
         // 有元素发散，整个数组表达式发散
@@ -1773,6 +2355,17 @@ namespace rx::semantic {
         // 空数组无法推断元素类型
         if (!has_element) {
             return {Type::makeError()};
+        }
+
+        for (std::size_t i = 0; i < previous_elements.size(); ++i) {
+            saveAdjustment(
+                expr->node_id,
+                previous_elements[i]->node_id,
+                AdjustmentRole::ArrayElement,
+                i,
+                previous_types[i],
+                element_type
+            );
         }
 
         return {
@@ -1831,6 +2424,17 @@ namespace rx::semantic {
         // 元素表达式发散，整个数组表达式发散
         if (element.type.isNever()) {
             return {Type::makeNever()};
+        }
+
+        if (expected_element) {
+            saveAdjustment(
+                expr->node_id,
+                expr->element->node_id,
+                AdjustmentRole::ArrayRepeatElement,
+                0,
+                element.type,
+                *expected_element
+            );
         }
 
         // 重复次数大于1时，元素必须实现Copy
@@ -1904,7 +2508,9 @@ namespace rx::semantic {
 
             // 找字段定义
             std::shared_ptr<ast::StructField> field_definition;
-            for (const auto& field : structure->second->fields) {
+            std::size_t field_index = 0;
+            for (std::size_t i = 0; i < structure->second->fields.size(); ++i) {
+                const auto& field = structure->second->fields[i];
 
                 if (!field || !field->type) {
                     return {Type::makeError()};
@@ -1912,6 +2518,7 @@ namespace rx::semantic {
 
                 if (field->name == initializer->name) {
                     field_definition = field;
+                    field_index = i;
                     break;
                 }
             }
@@ -1951,6 +2558,16 @@ namespace rx::semantic {
             if (!canAssignment(value.type, field_type)) {
                 return {Type::makeError()};
             }
+
+            saveAdjustment(
+                expr->node_id,
+                initializer->value->node_id,
+                AdjustmentRole::StructFieldValue,
+                field_index,
+                value.type,
+                field_type
+            );
+
             if (value.type.isNever()) {
                 has_never = true;
             }
@@ -2170,6 +2787,25 @@ namespace rx::semantic {
                 return {Type::makeNever()};
             }
 
+            if (expr->then_block->tail) {
+                saveAdjustment(
+                    expr->node_id,
+                    expr->then_block->tail->node_id,
+                    AdjustmentRole::IfThenValue,
+                    0,
+                    then_result.type,
+                    *expected_type
+                );
+            }
+            saveAdjustment(
+                expr->node_id,
+                expr->else_branch->node_id,
+                AdjustmentRole::IfElseValue,
+                0,
+                else_result.type,
+                *expected_type
+            );
+
             return {*expected_type, false, false};
         }
 
@@ -2207,6 +2843,25 @@ namespace rx::semantic {
         if (condition.type.isNever()) {
             return {Type::makeNever()};
         }
+
+        if (expr->then_block->tail) {
+            saveAdjustment(
+                expr->node_id,
+                expr->then_block->tail->node_id,
+                AdjustmentRole::IfThenValue,
+                0,
+                then_result.type,
+                result_type
+            );
+        }
+        saveAdjustment(
+            expr->node_id,
+            expr->else_branch->node_id,
+            AdjustmentRole::IfElseValue,
+            0,
+            else_result.type,
+            result_type
+        );
 
         return {result_type, false, false};
     }
@@ -2389,6 +3044,15 @@ namespace rx::semantic {
             return {Type::makeError()};
         }
 
+        saveAdjustment(
+            expr->node_id,
+            expr->value->node_id,
+            AdjustmentRole::ReturnValue,
+            0,
+            value.type,
+            context.return_type
+        );
+
         // return之后不会继续执行
         return {Type::makeNever()};
     }
@@ -2434,6 +3098,17 @@ namespace rx::semantic {
             }
 
             loop.break_types.push_back(value.type);
+
+            if (loop.expected_type && canAssignment(value.type, *loop.expected_type)) {
+                saveAdjustment(
+                    expr->node_id,
+                    expr->value->node_id,
+                    AdjustmentRole::BreakValue,
+                    0,
+                    value.type,
+                    *loop.expected_type
+                );
+            }
 
             return {Type::makeNever()};
         }
@@ -2491,7 +3166,12 @@ namespace rx::semantic {
             if (auto symbol = scope.find(name)) {
 
                 // 记录当前PathExpr对应的变量编号
-                info_.bindings[expr->node_id] = symbol->binding_id;
+                info_.symbols.bindBinding(expr->node_id, symbol->binding_id);
+
+                PathResolution resolution;
+                resolution.kind = PathResolutionKind::Binding;
+                resolution.binding_id = symbol->binding_id;
+                info_.symbols.setPathResolution(expr->node_id, resolution);
 
                 return {
                     symbol->type,
@@ -2515,6 +3195,13 @@ namespace rx::semantic {
                 if (type.isError()) {
                     return {Type::makeError()};
                 }
+
+                PathResolution resolution;
+                resolution.kind = PathResolutionKind::Constant;
+                resolution.constant_id = info_.symbols.getConstantId(
+                    global->second.constant->node_id
+                );
+                info_.symbols.setPathResolution(expr->node_id, resolution);
 
                 return {type, false, false};
             }
@@ -2576,6 +3263,15 @@ namespace rx::semantic {
             return {Type::makeError()};
         }
 
+        // 保存关联常量对应的编号
+        PathResolution resolution;
+        resolution.kind = PathResolutionKind::AssociatedConstant;
+        resolution.constant_id = info_.symbols.getConstantId(
+            member->second.constant->node_id
+        );
+        resolution.owner_struct_id = info_.symbols.getStructIdByName(type.struct_name);
+        info_.symbols.setPathResolution(expr->node_id, resolution);
+
         // 常量不是可以赋值的存储位置
         return {result, false, false};
     }
@@ -2589,7 +3285,8 @@ namespace rx::semantic {
         const std::string& self_type,
         Scope& scope,
         CheckContext& context,
-        bool& fasan
+        bool& fasan,
+        NodeId call_node
     ) {
         // 检查参数数量
         if (arguments.size() != parameters.size() + start) {
@@ -2631,6 +3328,16 @@ namespace rx::semantic {
             if (!canAssignment(argument.type, type)) {
                 return false;
             }
+
+            saveAdjustment(
+                call_node,
+                arguments[start + i]->node_id,
+                AdjustmentRole::CallArgument,
+                start + i,
+                argument.type,
+                type
+            );
+
             // 参数要求可变引用时，不能来自被限制的访问位置
             if (argument.mutable_access_blocked &&
                 type.isReference() &&
@@ -2653,7 +3360,8 @@ namespace rx::semantic {
         const std::string& self_type,
         Scope& scope,
         CheckContext& context,
-        bool fasan
+        bool fasan,
+        NodeId call_node
     ) {
         if (!function) {
             return {Type::makeError()};
@@ -2667,7 +3375,8 @@ namespace rx::semantic {
                 self_type,
                 scope,
                 context,
-                fasan)) {
+                fasan,
+                call_node)) {
             return {Type::makeError()};
         }
 
@@ -2759,6 +3468,14 @@ namespace rx::semantic {
                 if (argument.type.isError() || !canAssignment(argument.type, type)) {
                     return {Type::makeError()};
                 }
+                saveAdjustment(
+                    expr->node_id,
+                    expr->arguments[0]->node_id,
+                    AdjustmentRole::CallArgument,
+                    0,
+                    argument.type,
+                    type
+                );
                 if (argument.type.isNever()) {
                     return {Type::makeNever()};
                 }
@@ -2773,13 +3490,22 @@ namespace rx::semantic {
                 return {Type::makeError()};
             }
 
+            PathResolution resolution;
+            resolution.kind = PathResolutionKind::Function;
+            resolution.function_id = info_.symbols.getFunctionId(
+                it->second.function->node_id
+            );
+            info_.symbols.setPathResolution(path->node_id, resolution);
+
             return checkFunctionCall(
                 it->second.function,
                 expr->arguments,
                 0,
                 "",
                 scope,
-                context
+                context,
+                false,
+                expr->node_id
             );
         }
 
@@ -2824,6 +3550,14 @@ namespace rx::semantic {
             if (argument.type.isError() || !canAssignment(argument.type, *type.inner)) {
                 return {Type::makeError()};
             }
+            saveAdjustment(
+                expr->node_id,
+                expr->arguments[0]->node_id,
+                AdjustmentRole::CallArgument,
+                0,
+                argument.type,
+                *type.inner
+            );
             if (argument.type.isNever()) {
                 return {Type::makeNever()};
             }
@@ -2858,6 +3592,14 @@ namespace rx::semantic {
                     !canAssignment(receiver.type, receiver_type)) {
                     return {Type::makeError()};
                 }
+                saveAdjustment(
+                    expr->node_id,
+                    expr->arguments[0]->node_id,
+                    AdjustmentRole::CallArgument,
+                    0,
+                    receiver.type,
+                    receiver_type
+                );
                 if (receiver.type.isNever()) {
                     return {Type::makeNever()};
                 }
@@ -2887,6 +3629,22 @@ namespace rx::semantic {
                     !canAssignment(value.type, *type.inner)) {
                     return {Type::makeError()};
                 }
+                saveAdjustment(
+                    expr->node_id,
+                    expr->arguments[0]->node_id,
+                    AdjustmentRole::CallArgument,
+                    0,
+                    receiver.type,
+                    receiver_type
+                );
+                saveAdjustment(
+                    expr->node_id,
+                    expr->arguments[1]->node_id,
+                    AdjustmentRole::CallArgument,
+                    1,
+                    value.type,
+                    *type.inner
+                );
                 if (receiver.mutable_access_blocked) {
                     return {Type::makeError()};
                 }
@@ -2916,6 +3674,22 @@ namespace rx::semantic {
                     !canAssignment(index.type, index_type)) {
                     return {Type::makeError()};
                 }
+                saveAdjustment(
+                    expr->node_id,
+                    expr->arguments[0]->node_id,
+                    AdjustmentRole::CallArgument,
+                    0,
+                    receiver.type,
+                    receiver_type
+                );
+                saveAdjustment(
+                    expr->node_id,
+                    expr->arguments[1]->node_id,
+                    AdjustmentRole::CallArgument,
+                    1,
+                    index.type,
+                    index_type
+                );
                 if (receiver.mutable_access_blocked) {
                     return {Type::makeError()};
                 }
@@ -2945,13 +3719,21 @@ namespace rx::semantic {
 
                     // 没有self，直接检查普通参数
                     if (!function->receiver) {
+                        PathResolution resolution;
+                        resolution.kind = PathResolutionKind::Function;
+                        resolution.function_id = info_.symbols.getFunctionId(function->node_id);
+                        resolution.owner_struct_id = info_.symbols.getStructIdByName(type.struct_name);
+                        info_.symbols.setPathResolution(path->node_id, resolution);
+
                         return checkFunctionCall(
                             function,
                             expr->arguments,
                             0,
                             type.struct_name,
                             scope,
-                            context
+                            context,
+                            false,
+                            expr->node_id
                         );
                     }
 
@@ -2991,6 +3773,20 @@ namespace rx::semantic {
                         return {Type::makeError()};
                     }
 
+                    PathResolution resolution;
+                    resolution.kind = PathResolutionKind::Function;
+                    resolution.function_id = info_.symbols.getFunctionId(function->node_id);
+                    resolution.owner_struct_id = info_.symbols.getStructIdByName(type.struct_name);
+                    info_.symbols.setPathResolution(path->node_id, resolution);
+                    saveAdjustment(
+                        expr->node_id,
+                        expr->arguments[0]->node_id,
+                        AdjustmentRole::CallArgument,
+                        0,
+                        argument.type,
+                        self
+                    );
+
                     // self检查完以后，普通参数从1开始（第0个是self）
                     return checkFunctionCall(
                         function,
@@ -2999,7 +3795,8 @@ namespace rx::semantic {
                         type.struct_name,
                         scope,
                         context,
-                        argument.type.isNever()
+                        argument.type.isNever(),
+                        expr->node_id
                     );
                 }
             }
@@ -3028,6 +3825,14 @@ namespace rx::semantic {
                 !canAssignment(argument.type, ref)) {
                 return {Type::makeError()};
             }
+            saveAdjustment(
+                expr->node_id,
+                expr->arguments[0]->node_id,
+                AdjustmentRole::CallArgument,
+                0,
+                argument.type,
+                ref
+            );
 
             if (argument.type.isNever()) {
                 return {Type::makeNever()};
@@ -3178,6 +3983,18 @@ namespace rx::semantic {
                                         return {Type::makeError()};
                                     }
 
+                                    // 保存方法接收者调整和最终选中的函数
+                                    saveMethodReceiverAdjustment(
+                                        expr->node_id,
+                                        expr->receiver->node_id,
+                                        receiver.type,
+                                        candidate
+                                    );
+                                    info_.symbols.bindFunction(
+                                        expr->method->node_id,
+                                        info_.symbols.getFunctionId(function->node_id)
+                                    );
+
                                     // 检查普通参数
                                     return checkFunctionCall(
                                         function,
@@ -3185,7 +4002,9 @@ namespace rx::semantic {
                                         0,
                                         self_type,
                                         scope,
-                                        context
+                                        context,
+                                        false,
+                                        expr->node_id
                                     );
                                 }
                             }
@@ -3204,6 +4023,12 @@ namespace rx::semantic {
                         return {Type::makeError()};
                     }
 
+                    saveMethodReceiverAdjustment(
+                        expr->node_id,
+                        expr->receiver->node_id,
+                        receiver.type,
+                        candidate
+                    );
                     return {
                         *candidate.inner,
                         false,
@@ -3222,6 +4047,12 @@ namespace rx::semantic {
                         return {Type::makeError()};
                     }
 
+                    saveMethodReceiverAdjustment(
+                        expr->node_id,
+                        expr->receiver->node_id,
+                        receiver.type,
+                        candidate
+                    );
                     return {
                         Type::makeUSize(),
                         false,
@@ -3248,6 +4079,12 @@ namespace rx::semantic {
                             return {Type::makeError()};
                         }
 
+                        saveMethodReceiverAdjustment(
+                            expr->node_id,
+                            expr->receiver->node_id,
+                            receiver.type,
+                            candidate
+                        );
                         return {
                             Type::makeUSize(),
                             false,
@@ -3263,6 +4100,12 @@ namespace rx::semantic {
                             return {Type::makeError()};
                         }
 
+                        saveMethodReceiverAdjustment(
+                            expr->node_id,
+                            expr->receiver->node_id,
+                            receiver.type,
+                            candidate
+                        );
                         return {
                             Type::makeBool(),
                             false,
@@ -3300,6 +4143,21 @@ namespace rx::semantic {
                         if (argument.type.isError() || !canAssignment(argument.type, type)) {
                             return {Type::makeError()};
                         }
+
+                        saveMethodReceiverAdjustment(
+                            expr->node_id,
+                            expr->receiver->node_id,
+                            receiver.type,
+                            candidate
+                        );
+                        saveAdjustment(
+                            expr->node_id,
+                            expr->arguments[0]->node_id,
+                            AdjustmentRole::CallArgument,
+                            0,
+                            argument.type,
+                            type
+                        );
 
                         if (argument.type.isNever()) {
                             return {Type::makeNever()};
@@ -3339,6 +4197,21 @@ namespace rx::semantic {
                         if (argument.type.isError() || !canAssignment(argument.type, usize_type)) {
                             return {Type::makeError()};
                         }
+
+                        saveMethodReceiverAdjustment(
+                            expr->node_id,
+                            expr->receiver->node_id,
+                            receiver.type,
+                            candidate
+                        );
+                        saveAdjustment(
+                            expr->node_id,
+                            expr->arguments[0]->node_id,
+                            AdjustmentRole::CallArgument,
+                            0,
+                            argument.type,
+                            usize_type
+                        );
 
                         if (argument.type.isNever()) {
                             return {Type::makeNever()};

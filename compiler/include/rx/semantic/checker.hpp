@@ -36,6 +36,7 @@ namespace rx::semantic {
         std::string self_type;
         std::vector<LoopContext> loops;// 判断当前进入了哪些循环的记录栈，用来给break，return等判断当前循环
         std::size_t loop_jump_floor = 0;
+        FunctionSymbolId function_id = InvalidFunctionSymbolId;
     };
 
     
@@ -52,6 +53,41 @@ namespace rx::semantic {
 
         SemanticInfo info_;
         BindingId next_binding_id_ = 0;
+        FunctionSymbolId next_function_id_ = 0;
+        StructId next_struct_id_ = 0;
+        ConstantId next_constant_id_ = 0;
+        LoopId next_loop_id_ = 0;
+
+        void saveFunctionInfo(
+            const std::shared_ptr<ast::FunctionItem>& function,
+            const std::string& self_type
+        );
+        void saveConstantInfo(
+            const std::shared_ptr<ast::ConstantItem>& constant,
+            const std::string& self_type,
+            ConstEvaluator& evaluator
+        );
+        void saveAdjustment(
+            NodeId owner,
+            NodeId expression,
+            AdjustmentRole role,
+            std::size_t index,
+            const Type& source,
+            const Type& target
+        );
+        void saveDereferenceAdjustment(
+            NodeId owner,
+            NodeId expression,
+            AdjustmentRole role,
+            const Type& source,
+            const Type& target
+        );
+        void saveMethodReceiverAdjustment(
+            NodeId owner,
+            NodeId expression,
+            const Type& source,
+            const Type& target
+        );
 
         bool checkFunction(
             const std::shared_ptr<ast::FunctionItem>& function,
@@ -157,7 +193,8 @@ namespace rx::semantic {
             const std::string& self_type,
             Scope& scope,
             CheckContext& context,//函数调用上下文
-            bool& fasan
+            bool& fasan,
+            NodeId call_node
         );
 
         // 检查已经确定的函数调用
@@ -168,7 +205,8 @@ namespace rx::semantic {
             const std::string& self_type,
             Scope& scope,
             CheckContext& context,
-            bool fasan = false
+            bool fasan = false,
+            NodeId call_node = ast::InvalidNodeId
         );
 
         ExprResult checkCall(
