@@ -100,9 +100,7 @@ namespace rx::semantic {
         const Type& source,
         const Type& target
     ) {
-        if (source.isError() || target.isError() || source.isNever() || source == target) {
-            return;
-        }
+        if (source.isError() || target.isError()) return;
 
         AdjustmentPlan plan;
         plan.expression_node = expression;
@@ -110,6 +108,12 @@ namespace rx::semantic {
         plan.index = index;
         plan.source_type = source;
         plan.target_type = target;
+
+        // 即使无需转换，也保存一份明确的空AdjustmentPlan
+        if (source.isNever() || source == target) {
+            info_.adjustments.setPlan(owner, plan);
+            return;
+        }
 
         if (source.isReference() && target.isReference() &&
             source.inner && target.inner) {
@@ -181,15 +185,19 @@ namespace rx::semantic {
         const Type& source,
         const Type& target
     ) {
-        if (source.isError() || target.isError() || source.isNever() || source == target) {
-            return;
-        }
+        if (source.isError() || target.isError()) return;
 
         AdjustmentPlan plan;
         plan.expression_node = expression;
         plan.role = role;
         plan.source_type = source;
         plan.target_type = target;
+
+        // 即使无需转换，也保存一份明确的空AdjustmentPlan
+        if (source.isNever() || source == target) {
+            info_.adjustments.setPlan(owner, plan);
+            return;
+        }
 
         Type current = source;
         while (current != target) {
@@ -221,15 +229,19 @@ namespace rx::semantic {
         const Type& source,
         const Type& target
     ) {
-        if (source.isError() || target.isError() || source.isNever() || source == target) {
-            return;
-        }
+        if (source.isError() || target.isError()) return;
 
         AdjustmentPlan plan;
         plan.expression_node = expression;
         plan.role = AdjustmentRole::MethodReceiver;
         plan.source_type = source;
         plan.target_type = target;
+
+        // 即使无需转换，也保存一份明确的空AdjustmentPlan
+        if (source.isNever() || source == target) {
+            info_.adjustments.setPlan(owner, plan);
+            return;
+        }
 
         if (source.isReference() && target.isReference() &&
             source.inner && target.inner &&
@@ -359,41 +371,19 @@ namespace rx::semantic {
             }
         }
 
+        // 保存并验证所有全局常量，包括未使用的常量
         for (const auto& item : program->items) {
-
-        // 将原来检查item的部分加上impl
-        if (auto function = std::dynamic_pointer_cast<ast::FunctionItem>(item)) {
-            if (!checkFunction(function, "")) {
-                return false;
-            }
-            continue;
+            auto constant = std::dynamic_pointer_cast<ast::ConstantItem>(item);
+            if (!constant) continue;
+            ConstValue value;
+            if (!evaluator.evaluateConstant(constant, value)) return false;
+            ConstantInfo info = info_.symbols.getConstant(
+                info_.symbols.getConstantId(constant->node_id)
+            );
+            info.value = value;
+            info.has_value = true;
+            info_.symbols.setConstant(info);
         }
-
-        // impl 中的方法
-        auto implementation = std::dynamic_pointer_cast<ast::ImplItem>(item);
-
-        if (!implementation) {
-            continue;
-        }
-        Type owner_type = resolveType(
-            implementation->target_type
-        );
-        if (!owner_type.isStruct()) {
-            return false;
-        }
-
-        for (const auto& associated_item : implementation->items) {
-
-            auto function = std::get_if<std::shared_ptr<ast::FunctionItem> >(&associated_item->value);
-
-            if (!function) {
-                continue;
-            }
-            if (!*function || !checkFunction(*function, owner_type.struct_name)) {
-                return false;
-            }
-        }
-    }
 
         // 检查所有关联常量，包括未被其他表达式引用的常量
         for (const auto& owner : associated_map) {
@@ -410,6 +400,12 @@ namespace rx::semantic {
                         owner.first)) {
                     return false;
                 }
+                ConstantInfo info = info_.symbols.getConstant(
+                    info_.symbols.getConstantId(member.second.constant->node_id)
+                );
+                info.value = value;
+                info.has_value = true;
+                info_.symbols.setConstant(info);
             }
         }
 
@@ -495,16 +491,42 @@ namespace rx::semantic {
             info_.symbols.setStruct(struct_info);
         }
 
-        // 检查函数体
+        // 字段和derive准备完毕以后，每个函数体只检查一次
         for (const auto& item : program->items) {
 
-            if (auto function = std::dynamic_pointer_cast<ast::FunctionItem>(item)) {
+        // 同时检查顶层函数和impl方法
+        if (auto function = std::dynamic_pointer_cast<ast::FunctionItem>(item)) {
+            if (!checkFunction(function, "")) {
+                return false;
+            }
+            continue;
+        }
 
-                if (!checkFunction(function, "")) {
-                    return false;
-                }
+        // impl 中的方法
+        auto implementation = std::dynamic_pointer_cast<ast::ImplItem>(item);
+
+        if (!implementation) {
+            continue;
+        }
+        Type owner_type = resolveType(
+            implementation->target_type
+        );
+        if (!owner_type.isStruct()) {
+            return false;
+        }
+
+        for (const auto& associated_item : implementation->items) {
+
+            auto function = std::get_if<std::shared_ptr<ast::FunctionItem> >(&associated_item->value);
+
+            if (!function) {
+                continue;
+            }
+            if (!*function || !checkFunction(*function, owner_type.struct_name)) {
+                return false;
             }
         }
+    }
 
         return true;
     }
@@ -682,7 +704,29 @@ namespace rx::semantic {
         return true;
     }
 
+
+    // 无论Block来自函数体还是表达式，都统一保存其最终语义结果
     ExprResult Checker::checkBlock(
+        const std::shared_ptr<ast::Block>& block,
+        Scope& parent,
+        CheckContext& context,
+        const Type* expected_type
+    ) {
+        ExprResult result = checkBlockImpl(block, parent, context, expected_type);
+        if (!block || result.type.isError()) return result;
+
+        BlockInfo info;
+        info.result_type = result.type;
+        info.has_expected_type = expected_type != nullptr;
+        if (expected_type) info.expected_type = *expected_type;
+        info.has_tail = block->tail != nullptr;
+        if (block->tail) info.tail_node = block->tail->node_id;
+        info.can_complete_normally = !result.type.isNever();
+        info_.control_flow.setBlock(block->node_id, info);
+        return result;
+    }
+
+    ExprResult Checker::checkBlockImpl(
         const std::shared_ptr<ast::Block>& block,
         Scope& parent,
         CheckContext& context,
@@ -1200,6 +1244,14 @@ namespace rx::semantic {
                     info.result_is_place = true;
                     info_.operations.setUnary(expr->node_id, info);
 
+                    // 显式*解引用的结果是一个可寻址的位置
+                    DereferenceInfo place_info;
+                    place_info.source_type = operand.type;
+                    place_info.target_type = result_type;
+                    place_info.result_is_place = true;
+                    place_info.mutable_place = operand.type.mutable_reference && !operand.mutable_access_blocked;
+                    info_.places.setDereference(expr->node_id, place_info);
+
                     return {
                         result_type,
                         true,
@@ -1218,6 +1270,13 @@ namespace rx::semantic {
                     info.result_type = result_type;
                     info.result_is_place = true;
                     info_.operations.setUnary(expr->node_id, info);
+
+                    DereferenceInfo place_info;
+                    place_info.source_type = operand.type;
+                    place_info.target_type = result_type;
+                    place_info.result_is_place = true;
+                    place_info.mutable_place = operand.is_mutable && !operand.mutable_access_blocked;
+                    info_.places.setDereference(expr->node_id, place_info);
 
                     return {
                         result_type,
@@ -1887,6 +1946,21 @@ namespace rx::semantic {
                     current_type
                 );
 
+                // 保存字段在结构体中的实际位置，IR无需重新查找字段名
+                FieldAccessInfo access_info;
+                access_info.struct_id = info_.symbols.getStructIdByName(current_type.struct_name);
+                access_info.field_name = expr->field;
+                access_info.base_type = current_type;
+                access_info.field_type = field_type;
+                const StructInfo& resolved_struct = info_.symbols.getStruct(access_info.struct_id);
+                for (std::size_t i = 0; i < resolved_struct.fields.size(); ++i) {
+                    if (resolved_struct.fields[i].name == expr->field) {
+                        access_info.field_index = resolved_struct.fields[i].index;
+                        break;
+                    }
+                }
+                info_.places.setFieldAccess(expr->node_id, access_info);
+
                 return {
                     field_type,
                     true,
@@ -2235,6 +2309,18 @@ namespace rx::semantic {
             current_type
         );
 
+        // 保存数组或Vec的具体索引方式，IR只执行对应的寻址操作
+        IndexInfo index_info;
+        index_info.kind = current_type.isArray()
+            ? IndexBaseKind::Array : IndexBaseKind::Vec;
+        index_info.container_type = current_type;
+        index_info.element_type = element_type;
+        index_info.index_type = usize_type;
+        if (current_type.isArray()) {
+            index_info.array_length = current_type.array_length;
+        }
+        info_.places.setIndex(expr->node_id, index_info);
+
         // Array索引继承修改权限
         if (current_type.isArray()) {
             return {
@@ -2368,6 +2454,14 @@ namespace rx::semantic {
             );
         }
 
+        // 保存最终共同元素类型和数组长度
+        ArrayInfo array_info;
+        array_info.element_type = element_type;
+        array_info.length = static_cast<std::uint64_t>(expr->elements.size());
+        array_info.is_repeat = false;
+        array_info.element_requires_copy = false;
+        info_.aggregates.setArray(expr->node_id, array_info);
+
         return {
             Type::makeArray(element_type, static_cast<std::uint64_t>(expr->elements.size())),
             false,
@@ -2442,6 +2536,14 @@ namespace rx::semantic {
             return {Type::makeError()};
         }
 
+        // 重复数组的次数已经由ConstEvaluator计算完成
+        ArrayInfo array_info;
+        array_info.element_type = element.type;
+        array_info.length = count;
+        array_info.is_repeat = true;
+        array_info.element_requires_copy = count > 1;
+        info_.aggregates.setArray(expr->node_id, array_info);
+
         return {
             Type::makeArray(element.type, count),
             false,
@@ -2490,6 +2592,9 @@ namespace rx::semantic {
         }
 
         std::vector<std::string> initialized_fields;
+
+        StructInitInfo init_info;
+        init_info.struct_id = info_.symbols.getStructIdByName(struct_name);
 
         bool has_never = false;
 
@@ -2568,6 +2673,15 @@ namespace rx::semantic {
                 field_type
             );
 
+            // 保持源码顺序，字段编号仍使用结构体定义顺序
+            StructInitFieldInfo field_info;
+            field_info.initializer_node = initializer->node_id;
+            field_info.value_node = initializer->value->node_id;
+            field_info.name = initializer->name;
+            field_info.field_index = field_index;
+            field_info.field_type = field_type;
+            init_info.fields.push_back(field_info);
+
             if (value.type.isNever()) {
                 has_never = true;
             }
@@ -2595,6 +2709,8 @@ namespace rx::semantic {
             }
         }
 
+        info_.aggregates.setStructInit(expr->node_id, init_info);
+
         // 如果字段初始化过程中发散，整个表达式也发散
         if (has_never) {
             return {Type::makeNever()};
@@ -2602,7 +2718,7 @@ namespace rx::semantic {
         return {Type::makeStruct(struct_name), false, false};
     }
 
-    bool Checker::checkStructDerives(const std::shared_ptr<ast::StructItem>& structure) const {
+    bool Checker::checkStructDerives(const std::shared_ptr<ast::StructItem>& structure) {
 
         if (!structure) {
             return false;
@@ -2684,10 +2800,48 @@ namespace rx::semantic {
                 }
             }
         }
+        TraitInfo traits;
+        traits.has_copy = has_copy;
+        traits.has_clone = has_clone;
+        traits.has_partial_eq = has_partial_eq;
+        traits.has_eq = has_eq;
+        info_.aggregates.setTraits(
+            info_.symbols.getStructId(structure->node_id), traits
+        );
         return true;
     }
 
+
+    // 记录每条分支的检查结果，Generator无需重复推导分支共同类型
     ExprResult Checker::checkIf(
+        const std::shared_ptr<ast::IfExpr>& expr,
+        Scope& scope,
+        CheckContext& context,
+        const Type* expected_type
+    ) {
+        ExprResult result = checkIfImpl(expr, scope, context, expected_type);
+        if (!expr || result.type.isError()) return result;
+
+        IfInfo info;
+        info.condition_type = info_.expressions.get(expr->condition->node_id).type;
+        info.condition_can_complete = !info.condition_type.isNever();
+        info.then_type = info_.control_flow.getBlock(expr->then_block->node_id).result_type;
+        info.then_can_complete = !info.then_type.isNever();
+        info.has_else = expr->else_branch != nullptr;
+        if (expr->else_branch) {
+            info.else_type = info_.expressions.get(expr->else_branch->node_id).type;
+            info.else_can_complete = !info.else_type.isNever();
+        }
+        else {
+            info.else_type = Type::makeUnit();
+            info.else_can_complete = true;
+        }
+        info.result_type = result.type;
+        info_.control_flow.setIf(expr->node_id, info);
+        return result;
+    }
+
+    ExprResult Checker::checkIfImpl(
         const std::shared_ptr<ast::IfExpr>& expr,
         Scope& scope,
         CheckContext& context,
@@ -2901,6 +3055,7 @@ namespace rx::semantic {
 
         // 进入while循环
         LoopContext loop;
+        loop.id = next_loop_id_++;
         loop.allow_value_break = false;
 
         context.loops.push_back(loop);
@@ -2915,7 +3070,8 @@ namespace rx::semantic {
             &unit_type
         );
 
-        // 离开while循环
+        // 离开while循环，保留break和continue的语义目标
+        LoopContext finished_loop = context.loops.back();
         context.loops.pop_back();
 
         if (body.type.isError()) {
@@ -2926,6 +3082,17 @@ namespace rx::semantic {
         if (!body.type.isNever() && !body.type.isUnit()) {
             return {Type::makeError()};
         }
+
+        LoopInfo loop_info;
+        loop_info.id = finished_loop.id;
+        loop_info.node = expr->node_id;
+        loop_info.kind = LoopKind::While;
+        loop_info.result_type = condition.type.isNever()
+            ? Type::makeNever() : Type::makeUnit();
+        loop_info.can_complete_normally = !condition.type.isNever();
+        loop_info.break_nodes = finished_loop.break_nodes;
+        loop_info.continue_nodes = finished_loop.continue_nodes;
+        info_.control_flow.setLoop(loop_info);
 
         if (condition.type.isNever()) {
             return {Type::makeNever()};
@@ -2945,6 +3112,7 @@ namespace rx::semantic {
 
         // 进入loop循环
         LoopContext loop;
+        loop.id = next_loop_id_++;
         loop.allow_value_break = true;
         loop.expected_type = expected_type;
 
@@ -2960,8 +3128,9 @@ namespace rx::semantic {
             &unit_type
         );
 
-        // 先保存break类型，再退出当前loop
-        std::vector<Type> break_types = context.loops.back().break_types;
+        // 先保存break类型和归属编号，再退出当前loop
+        LoopContext finished_loop = context.loops.back();
+        std::vector<Type> break_types = finished_loop.break_types;
 
         context.loops.pop_back();
 
@@ -2975,6 +3144,15 @@ namespace rx::semantic {
 
         // 没有任何正常break，loop永远不会正常结束
         if (break_types.empty()) {
+            LoopInfo loop_info;
+            loop_info.id = finished_loop.id;
+            loop_info.node = expr->node_id;
+            loop_info.kind = LoopKind::Loop;
+            loop_info.result_type = Type::makeNever();
+            loop_info.can_complete_normally = false;
+            loop_info.break_nodes = finished_loop.break_nodes;
+            loop_info.continue_nodes = finished_loop.continue_nodes;
+            info_.control_flow.setLoop(loop_info);
             return {Type::makeNever()};
         }
 
@@ -2999,6 +3177,27 @@ namespace rx::semantic {
             return {Type::makeError()};
         }
 
+        // 循环结果类型确定以后，统一保存每个有效break的类型调整
+        for (std::size_t i = 0; i < break_types.size(); ++i) {
+            if (finished_loop.break_value_nodes[i] != ast::InvalidNodeId) {
+                saveAdjustment(
+                    finished_loop.break_nodes_with_type[i],
+                    finished_loop.break_value_nodes[i],
+                    AdjustmentRole::BreakValue, 0,
+                    break_types[i], result_type
+                );
+            }
+        }
+
+        LoopInfo loop_info;
+        loop_info.id = finished_loop.id;
+        loop_info.node = expr->node_id;
+        loop_info.kind = LoopKind::Loop;
+        loop_info.result_type = result_type;
+        loop_info.can_complete_normally = true;
+        loop_info.break_nodes = finished_loop.break_nodes;
+        loop_info.continue_nodes = finished_loop.continue_nodes;
+        info_.control_flow.setLoop(loop_info);
         return {result_type, false, false};
     }
 
@@ -3018,6 +3217,12 @@ namespace rx::semantic {
                 return {Type::makeError()};
             }
 
+            ReturnInfo info;
+            info.target_function = context.function_id;
+            info.expected_type = context.return_type;
+            info.has_value = false;
+            info.value_type = Type::makeUnit();
+            info_.control_flow.setReturn(expr->node_id, info);
             return {Type::makeNever()};
         }
 
@@ -3052,6 +3257,13 @@ namespace rx::semantic {
             value.type,
             context.return_type
         );
+
+        ReturnInfo info;
+        info.target_function = context.function_id;
+        info.expected_type = context.return_type;
+        info.has_value = true;
+        info.value_type = value.type;
+        info_.control_flow.setReturn(expr->node_id, info);
 
         // return之后不会继续执行
         return {Type::makeNever()};
@@ -3091,6 +3303,13 @@ namespace rx::semantic {
                 return {Type::makeError()};
             }
 
+            BreakInfo break_info;
+            break_info.target_loop = loop.id;
+            break_info.has_value = true;
+            break_info.value_type = value.type;
+            info_.control_flow.setBreak(expr->node_id, break_info);
+            loop.break_nodes.push_back(expr->node_id);
+
             // break后面的value本身发散
             // 实际上break不会真正发生，所以不记录break类型
             if (value.type.isNever()) {
@@ -3098,6 +3317,8 @@ namespace rx::semantic {
             }
 
             loop.break_types.push_back(value.type);
+            loop.break_nodes_with_type.push_back(expr->node_id);
+            loop.break_value_nodes.push_back(expr->value->node_id);
 
             if (loop.expected_type && canAssignment(value.type, *loop.expected_type)) {
                 saveAdjustment(
@@ -3113,9 +3334,18 @@ namespace rx::semantic {
             return {Type::makeNever()};
         }
 
+        BreakInfo break_info;
+        break_info.target_loop = loop.id;
+        break_info.has_value = false;
+        break_info.value_type = Type::makeUnit();
+        info_.control_flow.setBreak(expr->node_id, break_info);
+        loop.break_nodes.push_back(expr->node_id);
+
         // 单个的break对loop来说相当于break ()
         if (loop.allow_value_break) {
             loop.break_types.push_back(Type::makeUnit());
+            loop.break_nodes_with_type.push_back(expr->node_id);
+            loop.break_value_nodes.push_back(ast::InvalidNodeId);
         }
 
         // while里的break不需要记录类型，因为while固定为Unit
@@ -3135,6 +3365,13 @@ namespace rx::semantic {
         if (context.loops.size() <= context.loop_jump_floor) {
             return {Type::makeError()};
         }
+
+        // 记录该continue最终跳转到哪个循环
+        LoopContext& loop = context.loops.back();
+        ContinueInfo info;
+        info.target_loop = loop.id;
+        info_.control_flow.setContinue(expr->node_id, info);
+        loop.continue_nodes.push_back(expr->node_id);
 
         // continue之后当前路径用never占位
         return {Type::makeNever()};
@@ -3395,8 +3632,216 @@ namespace rx::semantic {
         return {type, false, false};
     }
 
-    // 包括普通函数，关联函数和builtin函数
+
+    // 统一记录调用目标：保留原来的检查逻辑，不在IR阶段重新解析函数名
     ExprResult Checker::checkCall(
+        const std::shared_ptr<ast::CallExpr>& expr,
+        Scope& scope,
+        CheckContext& context
+    ) {
+        ExprResult result = checkCallImpl(expr, scope, context);
+        if (!expr || !expr->callee || result.type.isError()) return result;
+
+        auto path = std::dynamic_pointer_cast<ast::PathExpr>(expr->callee);
+        if (!path || !path->path || path->path->segments.empty()) return result;
+
+        const auto& parts = path->path->segments;
+        const std::string name = parts.back()->name;
+
+        CallResolution call;
+        call.form = parts.size() == 1 ? CallForm::Direct : CallForm::Associated;
+        call.target_name = name;
+        call.return_type = result.type;
+
+        // 用户定义函数在原检查过程中已经得到PathResolution
+        if (info_.symbols.hasPathResolution(path->node_id)) {
+            const PathResolution& target = info_.symbols.getPathResolution(path->node_id);
+            if (target.kind == PathResolutionKind::Function) {
+                call.kind = CallKind::UserFunction;
+                call.function_id = target.function_id;
+                call.owner_struct_id = target.owner_struct_id;
+                const FunctionInfo& function = info_.symbols.getFunction(target.function_id);
+                call.return_type = function.return_type;
+
+                if (function.has_receiver) {
+                    call.has_receiver = true;
+                    call.receiver_type = function.receiver_type;
+                    call.receiver_argument_index = 0;
+                    call.receiver_node = expr->arguments[0]->node_id;
+                }
+            }
+        }
+        else {
+            call.kind = CallKind::Builtin;
+            Type owner_type = Type::makeError();
+
+            if (parts.size() == 1) {
+                if (name == "get_i32") {
+                    call.builtin = BuiltinKind::GetI32;
+                    call.return_type = Type::makeI32();
+                }
+                else if (name == "print_i32") {
+                    call.builtin = BuiltinKind::PrintI32;
+                    call.return_type = Type::makeUnit();
+                }
+                else if (name == "println_i32") {
+                    call.builtin = BuiltinKind::PrintlnI32;
+                    call.return_type = Type::makeUnit();
+                }
+            }
+            else {
+                auto type_path = std::make_shared<ast::Path>();
+                type_path->segments.push_back(parts[0]);
+                auto syntax = std::make_shared<ast::TypeSyntax>();
+                syntax->kind = ast::TypeSyntaxKind::Path;
+                syntax->path = type_path;
+                owner_type = resolveType(syntax, context.self_type);
+
+                if (owner_type.isBox() && name == "new") {
+                    call.builtin = BuiltinKind::BoxNew;
+                    call.return_type = owner_type;
+                }
+                else if (owner_type.isVec()) {
+                    if (name == "new") {
+                        call.builtin = BuiltinKind::VecNew;
+                        call.return_type = owner_type;
+                    }
+                    else if (name == "len") {
+                        call.builtin = BuiltinKind::VecLen;
+                        call.return_type = Type::makeUSize();
+                    }
+                    else if (name == "is_empty") {
+                        call.builtin = BuiltinKind::VecIsEmpty;
+                        call.return_type = Type::makeBool();
+                    }
+                    else if (name == "push") {
+                        call.builtin = BuiltinKind::VecPush;
+                        call.return_type = Type::makeUnit();
+                    }
+                    else if (name == "remove") {
+                        call.builtin = BuiltinKind::VecRemove;
+                        if (owner_type.inner) call.return_type = *owner_type.inner;
+                    }
+                }
+                else if (name == "clone") {
+                    call.builtin = BuiltinKind::Clone;
+                    call.return_type = owner_type;
+                    if (owner_type.isStruct()) {
+                        call.owner_struct_id = info_.symbols.getStructIdByName(owner_type.struct_name);
+                    }
+                }
+            }
+
+            // 关联函数形式的Vec方法与Clone显式接收第一个参数
+            if (call.builtin == BuiltinKind::VecLen ||
+                call.builtin == BuiltinKind::VecIsEmpty ||
+                call.builtin == BuiltinKind::VecPush ||
+                call.builtin == BuiltinKind::VecRemove ||
+                call.builtin == BuiltinKind::Clone) {
+                call.has_receiver = true;
+                call.receiver_argument_index = 0;
+                call.receiver_node = expr->arguments[0]->node_id;
+                call.receiver_type = Type::makeReference(
+                    owner_type,
+                    call.builtin == BuiltinKind::VecPush ||
+                    call.builtin == BuiltinKind::VecRemove
+                );
+            }
+        }
+
+        // 保存每个显式实参与最终形参的对应关系
+        for (std::size_t i = 0; i < expr->arguments.size(); ++i) {
+            CallArgumentInfo argument;
+            argument.expression_node = expr->arguments[i]->node_id;
+            argument.parameter_index = i;
+            const AdjustmentPlan* plan = info_.adjustments.findPlan(
+                expr->node_id, AdjustmentRole::CallArgument, i
+            );
+            argument.parameter_type = plan
+                ? plan->target_type
+                : info_.expressions.get(argument.expression_node).type;
+            call.arguments.push_back(argument);
+        }
+
+        info_.calls.set(expr->node_id, call);
+        return result;
+    }
+
+    // 将普通函数和方法调用归一为同一种CallResolution
+    ExprResult Checker::checkMethodCall(
+        const std::shared_ptr<ast::MethodCallExpr>& expr,
+        Scope& scope,
+        CheckContext& context
+    ) {
+        ExprResult result = checkMethodCallImpl(expr, scope, context);
+        if (!expr || !expr->receiver || !expr->method || result.type.isError()) return result;
+
+        CallResolution call;
+        call.form = CallForm::Method;
+        call.target_name = expr->method->name;
+        call.return_type = result.type;
+        call.has_receiver = true;
+        call.receiver_node = expr->receiver->node_id;
+
+        const AdjustmentPlan* receiver_plan = info_.adjustments.findPlan(
+            expr->node_id, AdjustmentRole::MethodReceiver
+        );
+        call.receiver_type = receiver_plan
+            ? receiver_plan->target_type
+            : info_.expressions.get(expr->receiver->node_id).type;
+
+        if (info_.symbols.hasFunction(expr->method->node_id)) {
+            call.kind = CallKind::UserFunction;
+            call.function_id = info_.symbols.getFunctionId(expr->method->node_id);
+            const FunctionInfo& function = info_.symbols.getFunction(call.function_id);
+            call.return_type = function.return_type;
+            call.owner_struct_id = function.owner_struct_id;
+        }
+        else {
+            call.kind = CallKind::Builtin;
+            const std::string& name = expr->method->name;
+            if (name == "clone") {
+                call.builtin = BuiltinKind::Clone;
+            }
+            else if (name == "len") {
+                Type receiver_type = call.receiver_type;
+                if (receiver_type.isReference() && receiver_type.inner) {
+                    receiver_type = *receiver_type.inner;
+                }
+                call.builtin = receiver_type.isArray()
+                    ? BuiltinKind::ArrayLen : BuiltinKind::VecLen;
+            }
+            else if (name == "is_empty") {
+                call.builtin = BuiltinKind::VecIsEmpty;
+            }
+            else if (name == "push") {
+                call.builtin = BuiltinKind::VecPush;
+            }
+            else if (name == "remove") {
+                call.builtin = BuiltinKind::VecRemove;
+            }
+        }
+
+        // 方法的第0个真实形参是receiver，显式实参从1开始
+        for (std::size_t i = 0; i < expr->arguments.size(); ++i) {
+            CallArgumentInfo argument;
+            argument.expression_node = expr->arguments[i]->node_id;
+            argument.parameter_index = i + 1;
+            const AdjustmentPlan* plan = info_.adjustments.findPlan(
+                expr->node_id, AdjustmentRole::CallArgument, i
+            );
+            argument.parameter_type = plan
+                ? plan->target_type
+                : info_.expressions.get(argument.expression_node).type;
+            call.arguments.push_back(argument);
+        }
+
+        info_.calls.set(expr->node_id, call);
+        return result;
+    }
+
+    // 包括普通函数，关联函数和builtin函数
+    ExprResult Checker::checkCallImpl(
         const std::shared_ptr<ast::CallExpr>& expr,
         Scope& scope,
         CheckContext& context
@@ -3844,7 +4289,7 @@ namespace rx::semantic {
         return {Type::makeError()};
     }
 
-    ExprResult Checker::checkMethodCall(
+    ExprResult Checker::checkMethodCallImpl(
         const std::shared_ptr<ast::MethodCallExpr>& expr,
         Scope& scope,
         CheckContext& context

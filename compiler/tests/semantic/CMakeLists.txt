@@ -24,3 +24,23 @@ add_test(
     NAME semantic_first_pass_test
     COMMAND semantic_first_pass_test
 )
+
+
+# Check the full Checker -> SemanticInfo handoff independently of ANTLR.
+add_executable(semantic_info_storage_test
+    semantic_info_storage_test.cpp
+    ../../src/ast/ast.cpp
+    ../../src/semantic/checker.cpp
+    ../../src/semantic/collector.cpp
+    ../../src/semantic/type.cpp
+    ../../src/semantic/declaration.cpp
+    ../../src/semantic/constevaluator.cpp
+    ../../src/semantic/scope.cpp
+)
+target_include_directories(semantic_info_storage_test PRIVATE
+    ../../include
+)
+add_test(
+    NAME semantic_info_storage_test
+    COMMAND semantic_info_storage_test
+)
