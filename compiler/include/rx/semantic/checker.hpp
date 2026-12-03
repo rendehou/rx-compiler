@@ -24,6 +24,12 @@ namespace rx::semantic {
 
     //记录循环信息的量
     struct LoopContext {
+        LoopId id = InvalidLoopId; // 当前循环的语义编号
+        std::vector<NodeId> break_nodes;
+        std::vector<NodeId> continue_nodes;
+        // 与break_types逐项对应，忽略发散的break值
+        std::vector<NodeId> break_nodes_with_type;
+        std::vector<NodeId> break_value_nodes;
         bool allow_value_break = false;//是否允许break带有值
         const Type* expected_type = nullptr;// return使用，预期返回值
         std::vector<Type> break_types;
@@ -99,6 +105,14 @@ namespace rx::semantic {
             Scope& parent,
             CheckContext& context,
             const Type* expected_type = nullptr
+        );
+
+        // 原有Block检查逻辑由包装函数调用，统一保存BlockInfo
+        ExprResult checkBlockImpl(
+            const std::shared_ptr<ast::Block>& block,
+            Scope& parent,
+            CheckContext& context,
+            const Type* expected_type
         );
 
         ExprResult checkStatement(
@@ -215,7 +229,19 @@ namespace rx::semantic {
             CheckContext& context
         );
 
+        ExprResult checkCallImpl(
+            const std::shared_ptr<ast::CallExpr>& expr,
+            Scope& scope,
+            CheckContext& context
+        );
+
         ExprResult checkMethodCall(
+            const std::shared_ptr<ast::MethodCallExpr>& expr,
+            Scope& scope,
+            CheckContext& context
+        );
+
+        ExprResult checkMethodCallImpl(
             const std::shared_ptr<ast::MethodCallExpr>& expr,
             Scope& scope,
             CheckContext& context
@@ -273,7 +299,7 @@ namespace rx::semantic {
             CheckContext& context
         );
 
-        bool checkStructDerives(const std::shared_ptr<ast::StructItem>& structure) const;
+        bool checkStructDerives(const std::shared_ptr<ast::StructItem>& structure);
 
         // 条件和循环
         ExprResult checkIf(
@@ -281,6 +307,14 @@ namespace rx::semantic {
             Scope& scope,
             CheckContext& context,
             const Type* expected_type = nullptr
+        );
+
+        // 原有If检查逻辑由包装函数调用，保存IfInfo
+        ExprResult checkIfImpl(
+            const std::shared_ptr<ast::IfExpr>& expr,
+            Scope& scope,
+            CheckContext& context,
+            const Type* expected_type
         );
 
         ExprResult checkWhile(
