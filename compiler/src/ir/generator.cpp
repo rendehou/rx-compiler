@@ -335,7 +335,7 @@ namespace rx::ir{
         FunctionContext& context
     ) {
         const semantic::AdjustmentPlan* plan = info_.adjustments.findPlan(owner, role, index);
-        if (plan && !plan->steps.empty() &&
+        if (plan && plan->steps.size() == 1 &&
             (plan->steps.front().kind == semantic::AdjustmentKind::BorrowShared ||
              plan->steps.front().kind == semantic::AdjustmentKind::BorrowMutable) &&
             isPlaceExpression(expression)) {
@@ -786,6 +786,8 @@ namespace rx::ir{
         FunctionContext& context
     ) {
         const semantic::BinaryInfo& operation = info_.operations.getBinary(expr.node_id);
+        if (operation.equality_kind == semantic::EqualityKind::DerivedPartialEq)
+            throw std::runtime_error("DerivedPartialEq lowering not implemented");
 
         // 先生成左操作数
         IRResult left = generateExpr(*expr.left, context);
@@ -799,7 +801,7 @@ namespace rx::ir{
         }
 
         // 逻辑与、逻辑或需要短路求值
-        if (expr.op == ast::BinaryOperator::LogicalAnd || expr.op == ast::BinaryOperator::LogicalOr) {
+        if (operation.is_short_circuit) {
 
             IRType bool_type;
             bool_type.kind = IRTypeKind::Integer;
@@ -1243,6 +1245,11 @@ namespace rx::ir{
         callee.name = function.name;
         IRValue returned = context.builder.createCall(callee, function.return_type, arguments);
         IRResult result;
+        if (info.return_type.isNever()) {
+            context.builder.createUnreachable();
+            result.falls_through = false;
+            return result;
+        }
         if (function.return_type.kind != IRTypeKind::Void) {
             result.has_value = true;
             result.value = returned;

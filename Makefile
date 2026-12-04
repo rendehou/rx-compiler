@@ -37,3 +37,9 @@ test-semantic:
 	@cmake -S compiler/tests/semantic -B target/semantic-test -DCMAKE_BUILD_TYPE=Debug
 	@cmake --build target/semantic-test --parallel 2
 	@ctest --test-dir target/semantic-test --output-on-failure
+
+.PHONY: test-ir-core
+test-ir-core:
+	@cmake -S compiler/tests/ir -B target/ir-test -DCMAKE_BUILD_TYPE=Debug
+	@cmake --build target/ir-test --parallel 2
+	@ctest --test-dir target/ir-test --output-on-failure
