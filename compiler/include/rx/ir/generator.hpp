@@ -17,19 +17,15 @@ namespace rx::ir {
         // 生成整个模块
         IRModule generateProgram(const ast::Program& program);
         
-        BlockId currentBlock() const;
-
     private:
         // 固定的语义信息
         const semantic::SemanticInfo& info_;
-
-        BlockId current_block_;
 
         // 正在生成的 IR 模块
         IRModule module_;
 
         // Ir函数编号
-        std::unordered_map<ast::NodeId, FunctionId> functions_;
+        std::unordered_map<semantic::FunctionSymbolId, FunctionId> functions_;
 
 
         // 第一遍收集函数签名、类型、常量等
@@ -158,6 +154,48 @@ namespace rx::ir {
 
 
         //辅助函数
+        // 一个操作数可能是内存位置，也可能是普通SSA值
+        struct OperandResult {
+            bool falls_through = true;
+            bool has_place = false;
+            IRPlace place;
+            IRResult result;
+            semantic::Type type;
+        };
+
+        // 统一执行SemanticInfo中按顺序保存的隐式调整
+        OperandResult emitAdjustedOperand(
+            const ast::Expr& expr,
+            semantic::NodeId owner,
+            semantic::AdjustmentRole role,
+            std::size_t index,
+            FunctionContext& context,
+            bool prefer_place = false
+        );
+
+        // 在分支值已经生成后执行剩余的引用转换，不再次求值表达式
+        IRValue applyValuePlan(
+            IRValue value,
+            const semantic::AdjustmentPlan& plan,
+            FunctionContext& context
+        );
+
+        IRResult emitAdjustedValue(
+            const ast::Expr& expr,
+            semantic::NodeId owner,
+            semantic::AdjustmentRole role,
+            std::size_t index,
+            FunctionContext& context
+        );
+
+        PlaceResult emitAdjustedPlace(
+            const ast::Expr& expr,
+            semantic::NodeId owner,
+            semantic::AdjustmentRole role,
+            std::size_t index,
+            FunctionContext& context
+        );
+
         // 取得一个表达式的存储位置
         PlaceResult emitPlace(
             const ast::Expr& expr,
@@ -184,11 +222,17 @@ namespace rx::ir {
             FunctionContext& context
         );
 
+        // 通过已经解析的CallResolution统一生成调用
+        IRResult emitResolvedCall(
+            semantic::NodeId node,
+            const ast::Expr* receiver,
+            const std::vector<std::shared_ptr<ast::Expr>>& arguments,
+            FunctionContext& context
+        );
+
         // Rx 类型转换为 LLVM IR 类型
         IRType lowerType(const semantic::Type& type);
 
-        std::size_t sizeOf(const semantic::Type& type);//判断占位数
-        std::size_t alignOf(const semantic::Type& type);// 调整位数
     };
 
 }

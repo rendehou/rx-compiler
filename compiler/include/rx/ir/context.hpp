@@ -30,6 +30,7 @@ namespace rx::ir {//翻译过程的中间信息
 
     // 当前进入的循环
     struct LoopFrame {
+        semantic::LoopId semantic_id = semantic::InvalidLoopId;
         BlockId break_target = 0;//执行break后的基本块
         BlockId continue_target = 0;//执行continue后的基本块
 
