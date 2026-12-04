@@ -53,9 +53,9 @@ int main() {
     rx::ir::IRPrinter printer(module);
     printer.print(output);
     const std::string text = output.str();
-    if (text.find("define void @\\\"main\\\"") == std::string::npos ||
-        text.find("define void @\\\"helper\\\"") == std::string::npos ||
-        text.find("call void @\\\"helper\\\"()") == std::string::npos) {
+    if (text.find("define void @\"main\"") == std::string::npos ||
+        text.find("define void @\"helper\"") == std::string::npos ||
+        text.find("call void @\"helper\"()") == std::string::npos) {
         std::cerr << text;
         return 1;
     }
