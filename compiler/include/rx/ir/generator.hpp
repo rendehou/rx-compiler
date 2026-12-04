@@ -23,13 +23,15 @@ namespace rx::ir {
         // 固定的语义信息
         const semantic::SemanticInfo& info_;
 
-        BlockId current_block_;
+        BlockId current_block_ = 0;
 
         // 正在生成的 IR 模块
         IRModule module_;
 
         // Ir函数编号
         std::unordered_map<ast::NodeId, FunctionId> functions_;
+        // 语义函数编号到IR模块函数下标的对应关系
+        std::unordered_map<semantic::FunctionSymbolId, FunctionId> symbol_functions_;
 
 
         // 第一遍收集函数签名、类型、常量等
@@ -158,6 +160,24 @@ namespace rx::ir {
 
 
         //辅助函数
+        // 执行一个操作数的有序隐式调整
+        IRValue applyAdjustment(
+            const ast::Expr& expression,
+            IRValue value,
+            ast::NodeId owner,
+            semantic::AdjustmentRole role,
+            std::size_t index,
+            FunctionContext& context
+        );
+
+        IRResult generateAdjustedExpr(
+            const ast::Expr& expression,
+            ast::NodeId owner,
+            semantic::AdjustmentRole role,
+            std::size_t index,
+            FunctionContext& context
+        );
+
         // 取得一个表达式的存储位置
         PlaceResult emitPlace(
             const ast::Expr& expr,

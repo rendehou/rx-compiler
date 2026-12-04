@@ -1,7 +1,18 @@
-#include "ir/generator.hpp"
+#include "rx/ir/generator.hpp"
 #include <stdexcept>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
 
 namespace rx::ir{
+
+    IRGenerator::IRGenerator(const semantic::SemanticInfo& info) : info_(info) {}
+
+    BlockId IRGenerator::currentBlock() const {
+        return current_block_;
+    }
+
 
     IRModule IRGenerator::generateProgram(
         const ast::Program& program
@@ -35,7 +46,7 @@ namespace rx::ir{
         IRFunction& ir_function = module_.functions.at(id);
 
         // 获取 Semantic 保存的函数信息
-        const semantic::FunctionInfo& info = info_.functions.at(function.node_id);
+        const semantic::FunctionInfo& info = info_.symbols.getFunctionByNode(function.node_id);
 
         FunctionContext context(
             module_,
@@ -121,7 +132,8 @@ namespace rx::ir{
         if (block.tail) {
             IRResult result = generateExpr(*block.tail, context);
             if (result.falls_through && result.has_value) {
-                result.value = emitReferenceCoercion(*block.tail, result.value, context);
+                result.value = applyAdjustment(*block.tail, result.value,
+                    block.node_id, semantic::AdjustmentRole::BlockTail, 0, context);
             }
             return result;
         }
@@ -217,34 +229,75 @@ namespace rx::ir{
     }
 
 
-    IRValue IRGenerator::emitValueDerefs(
+    // 按Checker保存的顺序逐步执行隐式类型调整。
+    IRValue IRGenerator::applyAdjustment(
+        const ast::Expr& expression,
         IRValue value,
-        semantic::Type type,
-        std::size_t count,
+        ast::NodeId owner,
+        semantic::AdjustmentRole role,
+        std::size_t index,
         FunctionContext& context
     ) {
-        for (std::size_t i = 0; i < count; ++i) {
-            type = *type.inner;
-            value = context.builder.createLoad(lowerType(type), value);
+        const semantic::AdjustmentPlan* plan = info_.adjustments.findPlan(owner, role, index);
+        if (!plan) return value;
+
+        for (std::size_t i = 0; i < plan->steps.size(); ++i) {
+            const semantic::AdjustmentStep& step = plan->steps[i];
+            switch (step.kind) {
+                case semantic::AdjustmentKind::Deref: {
+                    // Deref紧接Borrow时保留原对象地址，避免先复制聚合值。
+                    bool borrow_next = i + 1 < plan->steps.size() &&
+                        (plan->steps[i + 1].kind == semantic::AdjustmentKind::BorrowShared ||
+                         plan->steps[i + 1].kind == semantic::AdjustmentKind::BorrowMutable);
+                    if (!borrow_next) {
+                        value = context.builder.createLoad(lowerType(step.target_type), value);
+                    }
+                    break;
+                }
+                case semantic::AdjustmentKind::BorrowShared:
+                case semantic::AdjustmentKind::BorrowMutable:
+                    // 首步借用存储位置由generateAdjustedExpr处理；临时值需要栈槽。
+                    if (value.type.kind != IRTypeKind::Pointer) {
+                        IRValue address = context.builder.createAlloca(lowerType(step.source_type));
+                        context.builder.createStore(value, address);
+                        value = address;
+                    }
+                    break;
+                case semantic::AdjustmentKind::MutToShared:
+                    // LLVM opaque pointer中权限调整不改变机器值。
+                    break;
+            }
         }
         return value;
     }
 
-    IRValue IRGenerator::emitReferenceCoercion(
-        const ast::Expr& expr,
-        IRValue value,
+    // 根据调整计划判断要生成地址还是右值，避免对借用变量重复求值。
+    IRResult IRGenerator::generateAdjustedExpr(
+        const ast::Expr& expression,
+        ast::NodeId owner,
+        semantic::AdjustmentRole role,
+        std::size_t index,
         FunctionContext& context
     ) {
-        auto it = info_.coercions.find(expr.node_id);
-        if (it == info_.coercions.end()) {
-            return value;
+        const semantic::AdjustmentPlan* plan = info_.adjustments.findPlan(owner, role, index);
+        if (plan && !plan->steps.empty() &&
+            (plan->steps.front().kind == semantic::AdjustmentKind::BorrowShared ||
+             plan->steps.front().kind == semantic::AdjustmentKind::BorrowMutable) &&
+            isPlaceExpression(expression)) {
+            PlaceResult place = emitPlace(expression, context);
+            IRResult result;
+            result.falls_through = place.falls_through;
+            if (!place.falls_through) return result;
+            if (!place.has_place) throw std::runtime_error("generateAdjustedExpr");
+            result.has_value = true;
+            result.value = place.place.address;
+            return result; // 地址即是&/&mut的LLVM表示
         }
-        semantic::Type type = *info_.expr_types.at(expr.node_id).inner;
-        for (std::size_t i = 0; i < it->second.pointee_derefs; ++i) {
-            value = context.builder.createLoad(lowerType(type), value);
-            type = *type.inner;
+        IRResult result = generateExpr(expression, context);
+        if (result.falls_through && result.has_value) {
+            result.value = applyAdjustment(expression, result.value, owner, role, index, context);
         }
-        return value;
+        return result;
     }
 
     IRType IRGenerator::lowerType(
@@ -391,7 +444,7 @@ namespace rx::ir{
     ) {
         // 获取 Semantic 已经确定的整数类型
         IRType type = lowerType(
-            info_.expr_types.at(expr.node_id)
+            info_.expressions.get(expr.node_id).type
         );
         std::string spelling = expr.spelling;
 
@@ -499,7 +552,7 @@ namespace rx::ir{
     ) {
         // 根据 NodeId 找到 BindingId
         semantic::BindingId binding_id =
-            info_.bindings.at(expr.node_id);
+            info_.symbols.getBindingId(expr.node_id);
 
         // 根据 BindingId 获取变量存储位置
         const IRPlace& place = context.locals.at(binding_id);
@@ -515,11 +568,11 @@ namespace rx::ir{
     ) {
         // 获取变量 BindingId
         semantic::BindingId binding_id =
-            info_.bindings.at(statement.node_id);
+            info_.symbols.getBindingId(statement.node_id);
 
         // 获取变量类型
         const semantic::Type& variable_type =
-            info_.binding_types.at(binding_id);
+            info_.symbols.getBinding(binding_id).type;
 
         IRType type = lowerType(variable_type);
 
@@ -560,7 +613,8 @@ namespace rx::ir{
         if (statement.initializer) {
             emitWrite(
                 place,
-                emitReferenceCoercion(*statement.initializer, initializer.value, context),
+                applyAdjustment(*statement.initializer, initializer.value,
+                    statement.node_id, semantic::AdjustmentRole::LetInitializer, 0, context),
                 context
             );
         }
@@ -586,12 +640,8 @@ namespace rx::ir{
         }
 
         IRValue result_value;
-        operand.value = emitValueDerefs(
-            operand.value,
-            info_.expr_types.at(expr.operand->node_id),
-            info_.unary_derefs.count(expr.node_id) ? info_.unary_derefs.at(expr.node_id) : 0,
-            context
-        );
+        operand.value = applyAdjustment(*expr.operand, operand.value,
+            expr.node_id, semantic::AdjustmentRole::UnaryOperand, 0, context);
 
         switch (expr.op) {
 
@@ -659,39 +709,23 @@ namespace rx::ir{
         }
 
         // 获取 Semantic 已经确定的源类型与目标类型
-        const semantic::Type& source_type = info_.expr_types.at(expr.value->node_id);
-
-        const semantic::Type& target_type = info_.expr_types.at(expr.node_id);
-
-        IRType target_ir_type = lowerType(target_type);
+        // 显式转换的类型和指令种类由OperationInfo提供。
+        const semantic::CastInfo& operation = info_.operations.getCast(expr.node_id);
+        IRType target_ir_type = lowerType(operation.target_type);
         IRValue value = source.value;
-
-        unsigned source_bits = value.type.bits;
-        unsigned target_bits = target_ir_type.bits;
-
-        // 位宽相同，不需要生成转换指令
-        if (source_bits == target_bits) {
-            value.type = target_ir_type;
-        }
-
-        // 扩展位宽，sext与zext
-        else if (source_bits < target_bits) {
-
-            IROpcode opcode = source_type.isSignedInteger() ? IROpcode::SExt : IROpcode::ZExt;
-            value = context.builder.createCast(
-                opcode,
-                value,
-                target_ir_type
-            );
-        }
-
-        // trunc保留低位
-        else {
-            value = context.builder.createCast(
-                IROpcode::Trunc,
-                value,
-                target_ir_type
-            );
+        switch (operation.kind) {
+            case semantic::CastKind::NoOp:
+                value.type = target_ir_type;
+                break;
+            case semantic::CastKind::Trunc:
+                value = context.builder.createCast(IROpcode::Trunc, value, target_ir_type);
+                break;
+            case semantic::CastKind::ZeroExtend:
+                value = context.builder.createCast(IROpcode::ZExt, value, target_ir_type);
+                break;
+            case semantic::CastKind::SignExtend:
+                value = context.builder.createCast(IROpcode::SExt, value, target_ir_type);
+                break;
         }
 
         IRResult result;
@@ -705,8 +739,7 @@ namespace rx::ir{
         const ast::BinaryExpr& expr,
         FunctionContext& context
     ) {
-        const semantic::BinaryAdjustments& adjustments =
-            info_.binary_adjustments.at(expr.node_id);
+        const semantic::BinaryInfo& operation = info_.operations.getBinary(expr.node_id);
 
         // 先生成左操作数
         IRResult left = generateExpr(*expr.left, context);
@@ -809,25 +842,17 @@ namespace rx::ir{
         IRValue left_value = left.value;
         IRValue right_value = right.value;
 
-        left_value = emitValueDerefs(
-            left_value,
-            info_.expr_types.at(expr.left->node_id),
-            adjustments.left_derefs,
-            context
-        );
-        right_value = emitValueDerefs(
-            right_value,
-            info_.expr_types.at(expr.right->node_id),
-            adjustments.right_derefs,
-            context
-        );
+        left_value = applyAdjustment(*expr.left, left_value, expr.node_id,
+            semantic::AdjustmentRole::BinaryLeft, 0, context);
+        right_value = applyAdjustment(*expr.right, right_value, expr.node_id,
+            semantic::AdjustmentRole::BinaryRight, 0, context);
 
         IRValue value;
         IROpcode opcode = IROpcode::Add;
         IRPredicate predicate = IRPredicate::EQ;
 
         bool is_comparison = false;
-        bool is_signed = adjustments.is_signed;
+        bool is_signed = operation.is_signed;
 
         switch (expr.op) {
 
@@ -970,7 +995,8 @@ namespace rx::ir{
         }
 
         context.builder.createRet(
-            emitReferenceCoercion(*expr.value, value.value, context)
+            applyAdjustment(*expr.value, value.value, expr.node_id,
+                semantic::AdjustmentRole::ReturnValue, 0, context)
         );
 
         return result;
@@ -1022,25 +1048,20 @@ namespace rx::ir{
         if (expr.op == ast::AssignmentOperator::Assign) {
             emitWrite(
                 place.place,
-                emitReferenceCoercion(*expr.value, right.value, context),
+                applyAdjustment(*expr.value, right.value, expr.node_id,
+                    semantic::AdjustmentRole::AssignmentValue, 0, context),
                 context
             );
 
             return IRResult();
         }
 
-        const semantic::AssignmentAdjustments& adjustments =
-            info_.assignment_adjustments.at(expr.node_id);
-
-        IRValue right_value = emitValueDerefs(
-            right.value,
-            info_.expr_types.at(expr.value->node_id),
-            adjustments.right_derefs,
-            context
-        );
+        const semantic::AssignmentInfo& operation = info_.operations.getAssignment(expr.node_id);
+        IRValue right_value = applyAdjustment(*expr.value, right.value,
+            expr.node_id, semantic::AdjustmentRole::AssignmentValue, 0, context);
 
         IROpcode opcode = IROpcode::Add;
-        bool is_signed = adjustments.is_signed;
+        bool is_signed = operation.is_signed;
 
         switch (expr.op) {
 
@@ -1178,7 +1199,7 @@ namespace rx::ir{
 
             const ast::PathExpr& path = static_cast<const ast::PathExpr&>(expr);
 
-            semantic::BindingId binding_id = info_.bindings.at(path.node_id);
+            semantic::BindingId binding_id = info_.symbols.getBindingId(path.node_id);
 
             result.place = context.locals.at(binding_id);
             result.has_place = true;
@@ -1211,7 +1232,7 @@ namespace rx::ir{
 
             result.place.address = pointer.value;
             result.place.type = lowerType(
-                info_.expr_types.at(expr.node_id)
+                info_.expressions.get(expr.node_id).type
             );
 
             result.has_place = true;
@@ -1228,7 +1249,7 @@ namespace rx::ir{
                 throw std::runtime_error("emitPlace");
             }
 
-            semantic::Type base_type = info_.expr_types.at(field.base->node_id);
+            semantic::Type base_type = info_.expressions.get(field.base->node_id).type;
             std::size_t derefs = info_.access_adjustments.at(expr.node_id).base_derefs;
 
             IRValue base_address;
@@ -1368,7 +1389,7 @@ namespace rx::ir{
                 throw std::runtime_error("emitPlace");
             }
 
-            semantic::Type base_type = info_.expr_types.at(index_expr.base->node_id);
+            semantic::Type base_type = info_.expressions.get(index_expr.base->node_id).type;
             const semantic::AccessAdjustments& adjustments = info_.access_adjustments.at(expr.node_id);
             std::size_t derefs = adjustments.base_derefs;
             if (adjustments.is_vec) {
