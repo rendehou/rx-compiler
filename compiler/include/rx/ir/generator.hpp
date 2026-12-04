@@ -140,6 +140,13 @@ namespace rx::ir {
             FunctionContext& context
         );
 
+        // 依据已解析的调用信息发射函数或内置调用
+        IRResult emitResolvedCall(
+            const semantic::CallResolution& info,
+            const std::vector<IRValue>& arguments,
+            FunctionContext& context
+        );
+
         // 复合类型
         IRResult generateArrayList(
             const ast::ArrayListExpr& expr,

@@ -292,6 +292,7 @@ namespace rx::ir{
         const semantic::AdjustmentPlan* plan = info_.adjustments.findPlan(owner, role, index);
         if (!plan) return value;
 
+        bool address_from_deref = false;
         for (std::size_t i = 0; i < plan->steps.size(); ++i) {
             const semantic::AdjustmentStep& step = plan->steps[i];
             switch (step.kind) {
@@ -303,16 +304,18 @@ namespace rx::ir{
                     if (!borrow_next) {
                         value = context.builder.createLoad(lowerType(step.target_type), value);
                     }
+                    address_from_deref = borrow_next;
                     break;
                 }
                 case semantic::AdjustmentKind::BorrowShared:
                 case semantic::AdjustmentKind::BorrowMutable:
-                    // 首步借用存储位置由generateAdjustedExpr处理；临时值需要栈槽。
-                    if (value.type.kind != IRTypeKind::Pointer) {
+                    // 如果不是Deref留下的地址，借用值自身的存储位置。
+                    if (!address_from_deref) {
                         IRValue address = context.builder.createAlloca(lowerType(step.source_type));
                         context.builder.createStore(value, address);
                         value = address;
                     }
+                    address_from_deref = false;
                     break;
                 case semantic::AdjustmentKind::MutToShared:
                     // LLVM opaque pointer中权限调整不改变机器值。
@@ -456,6 +459,23 @@ namespace rx::ir{
                     if (function && *function) collectFunctionDeclaration(**function);
                 }
             }
+        }
+
+        // 只声明已确定的I/O ABI；Vec和Box需要另行设计Runtime。
+        const char* runtime_names[] = {"get_i32", "print_i32", "println_i32"};
+        for (std::size_t i = 0; i < 3; ++i) {
+            IRFunction function;
+            function.is_declaration = true;
+            function.name = runtime_names[i];
+            function.return_type = lowerType(i == 0
+                ? semantic::Type::makeI32() : semantic::Type::makeUnit());
+            if (i > 0) {
+                IRValue parameter;
+                parameter.kind = IRValueKind::Parameter;
+                parameter.type = lowerType(semantic::Type::makeI32());
+                function.parameters.push_back(parameter);
+            }
+            module_.functions.push_back(function);
         }
     }
 
@@ -1152,6 +1172,113 @@ namespace rx::ir{
             }
         }
         throw std::runtime_error("generateContinue target");
+    }
+
+    // 目标函数和调用方式均由CallInfo提供，不在IR重新进行候选方法查找。
+    IRResult IRGenerator::emitResolvedCall(
+        const semantic::CallResolution& info,
+        const std::vector<IRValue>& arguments,
+        FunctionContext& context
+    ) {
+        if (info.kind == semantic::CallKind::Builtin) {
+            switch (info.builtin) {
+                case semantic::BuiltinKind::GetI32:
+                case semantic::BuiltinKind::PrintI32:
+                case semantic::BuiltinKind::PrintlnI32: {
+                    IRValue callee;
+                    callee.kind = IRValueKind::Global;
+                    callee.type.kind = IRTypeKind::Pointer;
+                    callee.name = info.builtin == semantic::BuiltinKind::GetI32 ?
+                        "get_i32" : (info.builtin == semantic::BuiltinKind::PrintI32 ?
+                            "print_i32" : "println_i32");
+                    IRType type = lowerType(info.return_type);
+                    IRValue returned = context.builder.createCall(callee, type, arguments);
+                    IRResult result;
+                    if (type.kind != IRTypeKind::Void) {
+                        result.has_value = true;
+                        result.value = returned;
+                    }
+                    return result;
+                }
+                case semantic::BuiltinKind::ArrayLen: {
+                    semantic::Type type = info.receiver_type;
+                    if (type.isReference() && type.inner) type = *type.inner;
+                    if (!type.isArray()) throw std::runtime_error("ArrayLen receiver");
+                    IRResult result;
+                    result.has_value = true;
+                    result.value.kind = IRValueKind::IntegerConstant;
+                    result.value.type = lowerType(semantic::Type::makeUSize());
+                    result.value.integer = static_cast<std::int64_t>(type.array_length);
+                    return result;
+                }
+                case semantic::BuiltinKind::Clone: {
+                    if (arguments.empty()) throw std::runtime_error("Clone receiver");
+                    semantic::Type type = info.receiver_type;
+                    IRValue source = arguments[0];
+                    if (type.isReference() && type.inner) {
+                        type = *type.inner;
+                        source = context.builder.createLoad(lowerType(type), source);
+                    }
+                    return emitClone(source, type, context);
+                }
+                default:
+                    throw std::runtime_error("Builtin runtime ABI not implemented");
+            }
+        }
+        if (info.function_id == semantic::InvalidFunctionSymbolId)
+            throw std::runtime_error("Missing call target");
+        FunctionId id = symbol_functions_.at(info.function_id);
+        const IRFunction& function = module_.functions.at(id);
+        IRValue callee;
+        callee.kind = IRValueKind::Global;
+        callee.type.kind = IRTypeKind::Pointer;
+        callee.name = function.name;
+        IRValue returned = context.builder.createCall(callee, function.return_type, arguments);
+        IRResult result;
+        if (function.return_type.kind != IRTypeKind::Void) {
+            result.has_value = true;
+            result.value = returned;
+        }
+        return result;
+    }
+
+    IRResult IRGenerator::generateCall(
+        const ast::CallExpr& expr,
+        FunctionContext& context
+    ) {
+        const semantic::CallResolution& info = info_.calls.get(expr.node_id);
+        std::vector<IRValue> arguments;
+        for (std::size_t i = 0; i < expr.arguments.size(); ++i) {
+            IRResult value = generateAdjustedExpr(*expr.arguments[i], expr.node_id,
+                semantic::AdjustmentRole::CallArgument, i, context);
+            if (!value.falls_through) return value;
+            if (value.has_value) arguments.push_back(value.value);
+            else if (i >= info.arguments.size() || !info.arguments[i].parameter_type.isUnit())
+                throw std::runtime_error("generateCall argument");
+        }
+        return emitResolvedCall(info, arguments, context);
+    }
+
+    IRResult IRGenerator::generateMethodCall(
+        const ast::MethodCallExpr& expr,
+        FunctionContext& context
+    ) {
+        const semantic::CallResolution& info = info_.calls.get(expr.node_id);
+        std::vector<IRValue> arguments;
+        IRResult receiver = generateAdjustedExpr(*expr.receiver, expr.node_id,
+            semantic::AdjustmentRole::MethodReceiver, 0, context);
+        if (!receiver.falls_through) return receiver;
+        if (!receiver.has_value) throw std::runtime_error("generateMethodCall receiver");
+        arguments.push_back(receiver.value);
+        for (std::size_t i = 0; i < expr.arguments.size(); ++i) {
+            IRResult value = generateAdjustedExpr(*expr.arguments[i], expr.node_id,
+                semantic::AdjustmentRole::CallArgument, i, context);
+            if (!value.falls_through) return value;
+            if (value.has_value) arguments.push_back(value.value);
+            else if (i >= info.arguments.size() || !info.arguments[i].parameter_type.isUnit())
+                throw std::runtime_error("generateMethodCall argument");
+        }
+        return emitResolvedCall(info, arguments, context);
     }
 
     IRResult IRGenerator::generateReturn(
