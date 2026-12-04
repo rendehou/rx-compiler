@@ -151,6 +151,28 @@ namespace rx::ir{
     }
 
 
+    IRResult IRGenerator::generateStatement(
+        const ast::Statement& statement,
+        FunctionContext& context
+    ) {
+        switch (statement.category) {
+            case ast::NodeKind::EmptyStatement:
+                return IRResult();
+            case ast::NodeKind::LetStatement:
+                return generateLet(static_cast<const ast::LetStatement&>(statement), context);
+            case ast::NodeKind::ExpressionStatement: {
+                const ast::ExpressionStatement& expression =
+                    static_cast<const ast::ExpressionStatement&>(statement);
+                if (!expression.expression) throw std::runtime_error("generateStatement");
+                IRResult result = generateExpr(*expression.expression, context);
+                if (result.falls_through) return IRResult(); // 分号丢弃表达式值
+                return result;
+            }
+            default:
+                throw std::runtime_error("generateStatement");
+        }
+    }
+
     IRResult IRGenerator::generateExpr(
         const ast::Expr& expr,
         FunctionContext& context
@@ -191,10 +213,31 @@ namespace rx::ir{
                 );
 
             case ast::NodeKind::CastExpr:
-                return generateCast(
-                    static_cast<const ast::CastExpr&>(expr),
-                    context
-                );
+                return generateCast(static_cast<const ast::CastExpr&>(expr), context);
+            case ast::NodeKind::AssignmentExpr:
+                return generateAssignment(static_cast<const ast::AssignmentExpr&>(expr), context);
+            case ast::NodeKind::IfExpr:
+                return generateIf(static_cast<const ast::IfExpr&>(expr), context);
+            case ast::NodeKind::WhileExpr:
+                return generateWhile(static_cast<const ast::WhileExpr&>(expr), context);
+            case ast::NodeKind::LoopExpr:
+                return generateLoop(static_cast<const ast::LoopExpr&>(expr), context);
+            case ast::NodeKind::BreakExpr:
+                return generateBreak(static_cast<const ast::BreakExpr&>(expr), context);
+            case ast::NodeKind::ContinueExpr:
+                return generateContinue(static_cast<const ast::ContinueExpr&>(expr), context);
+            case ast::NodeKind::ReturnExpr:
+                return generateReturn(static_cast<const ast::ReturnExpr&>(expr), context);
+            case ast::NodeKind::CallExpr:
+                return generateCall(static_cast<const ast::CallExpr&>(expr), context);
+            case ast::NodeKind::MethodCallExpr:
+                return generateMethodCall(static_cast<const ast::MethodCallExpr&>(expr), context);
+            case ast::NodeKind::ArrayListExpr:
+                return generateArrayList(static_cast<const ast::ArrayListExpr&>(expr), context);
+            case ast::NodeKind::ArrayRepeatExpr:
+                return generateArrayRepeat(static_cast<const ast::ArrayRepeatExpr&>(expr), context);
+            case ast::NodeKind::StructInitExpr:
+                return generateStructInit(static_cast<const ast::StructInitExpr&>(expr), context);
 
             case ast::NodeKind::BlockExpr: {
 
@@ -620,68 +663,51 @@ namespace rx::ir{
         const ast::UnaryExpr& expr,
         FunctionContext& context
     ) {
-        // 先生成操作数
-        IRResult operand = generateExpr(*expr.operand, context);
-
-        if (!operand.falls_through) {
-            return operand;
+        const semantic::UnaryInfo& operation = info_.operations.getUnary(expr.node_id);
+        if (operation.op == ast::UnaryOperator::BorrowShared ||
+            operation.op == ast::UnaryOperator::BorrowMutable) {
+            // 显式借用返回原始存储位置，不能先load后借用临时副本。
+            PlaceResult place = emitPlace(*expr.operand, context);
+            IRResult result;
+            result.falls_through = place.falls_through;
+            if (!place.falls_through) return result;
+            if (!place.has_place) throw std::runtime_error("generateUnary borrow");
+            result.has_value = true;
+            result.value = place.place.address;
+            return result;
+        }
+        if (operation.op == ast::UnaryOperator::Dereference) {
+            PlaceResult place = emitPlace(expr, context);
+            IRResult result;
+            result.falls_through = place.falls_through;
+            if (!place.falls_through) return result;
+            if (!place.has_place) throw std::runtime_error("generateUnary deref");
+            if (place.place.type.kind == IRTypeKind::Void) return IRResult();
+            return emitRead(place.place, context);
         }
 
-        if (!operand.has_value) {
-            throw std::runtime_error("generateUnary");
-        }
+        IRResult operand = generateAdjustedExpr(*expr.operand, expr.node_id,
+            semantic::AdjustmentRole::UnaryOperand, 0, context);
+        if (!operand.falls_through) return operand;
+        if (!operand.has_value) throw std::runtime_error("generateUnary operand");
 
-        IRValue result_value;
-        operand.value = applyAdjustment(*expr.operand, operand.value,
-            expr.node_id, semantic::AdjustmentRole::UnaryOperand, 0, context);
-
-        switch (expr.op) {
-
-            case ast::UnaryOperator::Negate: {
-                // -x 相当于 0 - x
-                IRValue zero;
-                zero.kind = IRValueKind::IntegerConstant;
-                zero.type = operand.value.type;
-                zero.integer = 0;
-
-                result_value = context.builder.createBinary(
-                    IROpcode::Sub,
-                    zero,
-                    operand.value
-                );
+        IRValue mask;
+        mask.kind = IRValueKind::IntegerConstant;
+        mask.type = operand.value.type;
+        IRResult result;
+        result.has_value = true;
+        switch (operation.op) {
+            case ast::UnaryOperator::Negate:
+                mask.integer = 0;
+                result.value = context.builder.createBinary(IROpcode::Sub, mask, operand.value);
                 break;
-            }
-
-            case ast::UnaryOperator::Not: {
-                // bool: xor 1
-                // integer: xor -1，翻转所有位
-                IRValue mask;
-                mask.kind = IRValueKind::IntegerConstant;
-                mask.type = operand.value.type;
-
+            case ast::UnaryOperator::Not:
                 mask.integer = operand.value.type.bits == 1 ? 1 : -1;
-
-                result_value = context.builder.createBinary(
-                    IROpcode::Xor,
-                    operand.value,
-                    mask
-                );
+                result.value = context.builder.createBinary(IROpcode::Xor, operand.value, mask);
                 break;
-            }
-
-            case ast::UnaryOperator::Dereference:
-            case ast::UnaryOperator::BorrowShared:
-            case ast::UnaryOperator::BorrowMutable:
-                throw std::runtime_error("generateUnary");
-
             default:
                 throw std::runtime_error("generateUnary");
         }
-
-        IRResult result;
-        result.has_value = true;
-        result.value = result_value;
-
         return result;
     }
 
@@ -951,6 +977,182 @@ namespace rx::ir{
         return result;
     }
 
+
+    // If在各个前驱块生成结果后，用Phi合并SSA值。
+    IRResult IRGenerator::generateIf(
+        const ast::IfExpr& expr,
+        FunctionContext& context
+    ) {
+        const semantic::IfInfo& info = info_.control_flow.getIf(expr.node_id);
+        IRResult condition = generateExpr(*expr.condition, context);
+        if (!condition.falls_through) return condition;
+        if (!condition.has_value) throw std::runtime_error("generateIf condition");
+
+        BlockId then_block = context.builder.createBlock("if.then");
+        BlockId else_block = context.builder.createBlock("if.else");
+        BlockId merge_block = context.builder.createBlock("if.merge");
+        context.builder.createCondBr(condition.value, then_block, else_block);
+
+        IRType result_type = lowerType(info.result_type);
+        std::vector<IRPhiIncoming> incoming;
+        bool then_reaches = false;
+        bool else_reaches = false;
+
+        context.builder.setInsertPoint(then_block);
+        IRResult then_result = generateBlock(*expr.then_block, context);
+        if (then_result.falls_through) {
+            then_reaches = true;
+            if (result_type.kind != IRTypeKind::Void) {
+                if (!then_result.has_value) throw std::runtime_error("generateIf then value");
+                then_result.value = applyAdjustment(*expr.then_block->tail, then_result.value,
+                    expr.node_id, semantic::AdjustmentRole::IfThenValue, 0, context);
+                incoming.push_back(IRPhiIncoming{then_result.value, context.builder.currentBlock()});
+            }
+            context.builder.createBr(merge_block);
+        }
+
+        context.builder.setInsertPoint(else_block);
+        IRResult else_result;
+        if (expr.else_branch) else_result = generateExpr(*expr.else_branch, context);
+        if (else_result.falls_through) {
+            else_reaches = true;
+            if (result_type.kind != IRTypeKind::Void) {
+                if (!expr.else_branch || !else_result.has_value)
+                    throw std::runtime_error("generateIf else value");
+                else_result.value = applyAdjustment(*expr.else_branch, else_result.value,
+                    expr.node_id, semantic::AdjustmentRole::IfElseValue, 0, context);
+                incoming.push_back(IRPhiIncoming{else_result.value, context.builder.currentBlock()});
+            }
+            context.builder.createBr(merge_block);
+        }
+
+        context.builder.setInsertPoint(merge_block);
+        IRResult result;
+        if (!then_reaches && !else_reaches) {
+            context.builder.createUnreachable();
+            result.falls_through = false;
+            return result;
+        }
+        if (result_type.kind != IRTypeKind::Void) {
+            result.has_value = true;
+            result.value = context.builder.createPhi(result_type, incoming);
+        }
+        return result;
+    }
+
+    IRResult IRGenerator::generateWhile(
+        const ast::WhileExpr& expr,
+        FunctionContext& context
+    ) {
+        const semantic::LoopInfo& info = info_.control_flow.getLoopByNode(expr.node_id);
+        BlockId condition_block = context.builder.createBlock("while.cond");
+        BlockId body_block = context.builder.createBlock("while.body");
+        BlockId end_block = context.builder.createBlock("while.end");
+        context.builder.createBr(condition_block);
+
+        context.builder.setInsertPoint(condition_block);
+        IRResult condition = generateExpr(*expr.condition, context);
+        if (!condition.falls_through) {
+            context.builder.setInsertPoint(end_block);
+            context.builder.createUnreachable();
+            return condition;
+        }
+        if (!condition.has_value) throw std::runtime_error("generateWhile condition");
+        context.builder.createCondBr(condition.value, body_block, end_block);
+
+        LoopFrame frame;
+        frame.loop_id = info.id;
+        frame.break_target = end_block;
+        frame.continue_target = condition_block;
+        context.loops.push_back(frame);
+        context.builder.setInsertPoint(body_block);
+        IRResult body = generateBlock(*expr.body, context);
+        if (body.falls_through && !context.builder.isTerminated())
+            context.builder.createBr(condition_block);
+        context.loops.pop_back();
+
+        context.builder.setInsertPoint(end_block);
+        return IRResult();
+    }
+
+    IRResult IRGenerator::generateLoop(
+        const ast::LoopExpr& expr,
+        FunctionContext& context
+    ) {
+        const semantic::LoopInfo& info = info_.control_flow.getLoopByNode(expr.node_id);
+        BlockId body_block = context.builder.createBlock("loop.body");
+        BlockId end_block = context.builder.createBlock("loop.end");
+        LoopFrame frame;
+        frame.loop_id = info.id;
+        frame.break_target = end_block;
+        frame.continue_target = body_block;
+        IRType result_type = lowerType(info.result_type);
+        if (info.can_complete_normally && result_type.kind != IRTypeKind::Void) {
+            frame.has_result_slot = true;
+            frame.result_slot.type = result_type;
+            frame.result_slot.address = context.builder.createAlloca(result_type);
+        }
+        context.loops.push_back(frame);
+        context.builder.createBr(body_block);
+        context.builder.setInsertPoint(body_block);
+        IRResult body = generateBlock(*expr.body, context);
+        if (body.falls_through && !context.builder.isTerminated())
+            context.builder.createBr(body_block);
+        context.loops.pop_back();
+
+        context.builder.setInsertPoint(end_block);
+        IRResult result;
+        if (!info.can_complete_normally) {
+            context.builder.createUnreachable();
+            result.falls_through = false;
+        }
+        else if (frame.has_result_slot) {
+            result = emitRead(frame.result_slot, context);
+        }
+        return result;
+    }
+
+    IRResult IRGenerator::generateBreak(
+        const ast::BreakExpr& expr,
+        FunctionContext& context
+    ) {
+        const semantic::BreakInfo& info = info_.control_flow.getBreak(expr.node_id);
+        LoopFrame frame;
+        bool found = false;
+        for (std::size_t i = context.loops.size(); i > 0; --i) {
+            if (context.loops[i - 1].loop_id == info.target_loop) {
+                frame = context.loops[i - 1]; found = true; break;
+            }
+        }
+        if (!found) throw std::runtime_error("generateBreak target");
+        if (expr.value) {
+            IRResult value = generateAdjustedExpr(*expr.value, expr.node_id,
+                semantic::AdjustmentRole::BreakValue, 0, context);
+            if (!value.falls_through) return value;
+            if (frame.has_result_slot) {
+                if (!value.has_value) throw std::runtime_error("generateBreak value");
+                emitWrite(frame.result_slot, value.value, context);
+            }
+        }
+        context.builder.createBr(frame.break_target);
+        IRResult result;
+        result.falls_through = false;
+        return result;
+    }
+
+    IRResult IRGenerator::generateContinue(
+        const ast::ContinueExpr& expr,
+        FunctionContext& context
+    ) {
+        const semantic::ContinueInfo& info = info_.control_flow.getContinue(expr.node_id);
+        for (std::size_t i = context.loops.size(); i > 0; --i) {
+            if (context.loops[i - 1].loop_id == info.target_loop) {
+                context.builder.createBr(context.loops[i - 1].continue_target);
+                IRResult result; result.falls_through = false; return result;
+            }
+        }
+        throw std::runtime_error("generateContinue target");
+    }
 
     IRResult IRGenerator::generateReturn(
         const ast::ReturnExpr& expr,
