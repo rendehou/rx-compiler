@@ -1,7 +1,10 @@
-#include "ir/generator.hpp"
+#include "rx/ir/generator.hpp"
 #include <stdexcept>
 
 namespace rx::ir{
+
+    IRGenerator::IRGenerator(const semantic::SemanticInfo& info)
+        : info_(info) {}
 
     IRModule IRGenerator::generateProgram(
         const ast::Program& program
@@ -35,7 +38,8 @@ namespace rx::ir{
         IRFunction& ir_function = module_.functions.at(id);
 
         // 获取 Semantic 保存的函数信息
-        const semantic::FunctionInfo& info = info_.functions.at(function.node_id);
+        const semantic::FunctionInfo& info =
+            info_.symbols.getFunctionByNode(function.node_id);
 
         FunctionContext context(
             module_,
@@ -121,7 +125,10 @@ namespace rx::ir{
         if (block.tail) {
             IRResult result = generateExpr(*block.tail, context);
             if (result.falls_through && result.has_value) {
-                result.value = emitReferenceCoercion(*block.tail, result.value, context);
+                result.value = emitAdjustment(
+                    result.value, block.node_id,
+                    semantic::AdjustmentRole::BlockTail, 0, context
+                );
             }
             return result;
         }
@@ -217,33 +224,37 @@ namespace rx::ir{
     }
 
 
-    IRValue IRGenerator::emitValueDerefs(
+    // 读取Semantic已保存的自动调整步骤，按原有顺序执行
+    IRValue IRGenerator::emitAdjustment(
         IRValue value,
-        semantic::Type type,
-        std::size_t count,
+        ast::NodeId owner,
+        semantic::AdjustmentRole role,
+        std::size_t index,
         FunctionContext& context
     ) {
-        for (std::size_t i = 0; i < count; ++i) {
-            type = *type.inner;
-            value = context.builder.createLoad(lowerType(type), value);
-        }
-        return value;
-    }
+        const semantic::AdjustmentPlan* plan =
+            info_.adjustments.findPlan(owner, role, index);
 
-    IRValue IRGenerator::emitReferenceCoercion(
-        const ast::Expr& expr,
-        IRValue value,
-        FunctionContext& context
-    ) {
-        auto it = info_.coercions.find(expr.node_id);
-        if (it == info_.coercions.end()) {
+        if (!plan) {
             return value;
         }
-        semantic::Type type = *info_.expr_types.at(expr.node_id).inner;
-        for (std::size_t i = 0; i < it->second.pointee_derefs; ++i) {
-            value = context.builder.createLoad(lowerType(type), value);
-            type = *type.inner;
+
+        for (const auto& step : plan->steps) {
+            if (step.kind == semantic::AdjustmentKind::Deref) {
+                // 一层解引用：从指针读取目标类型的值
+                value = context.builder.createLoad(
+                    lowerType(step.target_type), value
+                );
+            }
+            else if (step.kind == semantic::AdjustmentKind::MutToShared) {
+                // 不透明指针下共享借用不改变LLVM表示
+            }
+            else {
+                // 显式借用和方法receiver尚未在原Generator中实现
+                throw std::runtime_error("emitAdjustment");
+            }
         }
+
         return value;
     }
 
@@ -320,18 +331,12 @@ namespace rx::ir{
             IRTypeDef type_def;
             type_def.name = structure->name;
 
-            // 收集结构体字段类型
-            for (const auto& field : structure->fields) {
+            // 字段类型已经由Semantic保存，沿用原来的字段顺序
+            const semantic::StructInfo& info =
+                info_.symbols.getStructByNode(structure->node_id);
 
-                semantic::Type field_type = 
-                semantic::resolveType(
-                        field->type,
-                        structure->name
-                    );
-
-                type_def.fields.push_back(
-                    lowerType(field_type)
-                );
+            for (const auto& field : info.fields) {
+                type_def.fields.push_back(lowerType(field.type));
             }
 
             module_.type_defs.push_back(type_def);
@@ -351,23 +356,17 @@ namespace rx::ir{
             // 保存函数名称
             ir_function.name = function->name;
 
-            // 解析返回类型
-            semantic::Type return_type = function->return_type
-                ? semantic::resolveType(function->return_type)
-                : semantic::Type::makeUnit();
-
-            ir_function.return_type = lowerType(return_type);
+            // 函数签名已在Semantic阶段检查并保存
+            const semantic::FunctionInfo& info =
+                info_.symbols.getFunctionByNode(function->node_id);
+            ir_function.return_type = lowerType(info.return_type);
 
             // 收集参数
-            for (std::size_t i = 0; i < function->parameters.size(); ++i) {
-
-                const auto& parameter = function->parameters[i];
-
-                semantic::Type parameter_type = semantic::resolveType(parameter->type);
+            for (std::size_t i = 0; i < info.parameter_types.size(); ++i) {
 
                 IRValue ir_parameter;
                 ir_parameter.kind = IRValueKind::Parameter;
-                ir_parameter.type = lowerType(parameter_type);
+                ir_parameter.type = lowerType(info.parameter_types[i]);
                 ir_parameter.id = i;
 
                 ir_function.parameters.push_back(ir_parameter);
@@ -391,7 +390,7 @@ namespace rx::ir{
     ) {
         // 获取 Semantic 已经确定的整数类型
         IRType type = lowerType(
-            info_.expr_types.at(expr.node_id)
+            info_.expressions.get(expr.node_id).type
         );
         std::string spelling = expr.spelling;
 
@@ -499,7 +498,7 @@ namespace rx::ir{
     ) {
         // 根据 NodeId 找到 BindingId
         semantic::BindingId binding_id =
-            info_.bindings.at(expr.node_id);
+            info_.symbols.getBindingId(expr.node_id);
 
         // 根据 BindingId 获取变量存储位置
         const IRPlace& place = context.locals.at(binding_id);
@@ -515,11 +514,11 @@ namespace rx::ir{
     ) {
         // 获取变量 BindingId
         semantic::BindingId binding_id =
-            info_.bindings.at(statement.node_id);
+            info_.symbols.getBindingId(statement.node_id);
 
         // 获取变量类型
         const semantic::Type& variable_type =
-            info_.binding_types.at(binding_id);
+            info_.symbols.getBinding(binding_id).type;
 
         IRType type = lowerType(variable_type);
 
@@ -560,7 +559,10 @@ namespace rx::ir{
         if (statement.initializer) {
             emitWrite(
                 place,
-                emitReferenceCoercion(*statement.initializer, initializer.value, context),
+                emitAdjustment(
+                    initializer.value, statement.node_id,
+                    semantic::AdjustmentRole::LetInitializer, 0, context
+                ),
                 context
             );
         }
@@ -586,11 +588,9 @@ namespace rx::ir{
         }
 
         IRValue result_value;
-        operand.value = emitValueDerefs(
-            operand.value,
-            info_.expr_types.at(expr.operand->node_id),
-            info_.unary_derefs.count(expr.node_id) ? info_.unary_derefs.at(expr.node_id) : 0,
-            context
+        operand.value = emitAdjustment(
+            operand.value, expr.node_id,
+            semantic::AdjustmentRole::UnaryOperand, 0, context
         );
 
         switch (expr.op) {
@@ -658,40 +658,27 @@ namespace rx::ir{
             throw std::runtime_error("generateCast");
         }
 
-        // 获取 Semantic 已经确定的源类型与目标类型
-        const semantic::Type& source_type = info_.expr_types.at(expr.value->node_id);
-
-        const semantic::Type& target_type = info_.expr_types.at(expr.node_id);
-
-        IRType target_ir_type = lowerType(target_type);
+        // 直接使用SemanticInfo已经确定的转换方式
+        const semantic::CastInfo& info = info_.operations.getCast(expr.node_id);
+        IRType target_ir_type = lowerType(info.target_type);
         IRValue value = source.value;
 
-        unsigned source_bits = value.type.bits;
-        unsigned target_bits = target_ir_type.bits;
+        switch (info.kind) {
+            case semantic::CastKind::NoOp:
+                value.type = target_ir_type;
+                break;
 
-        // 位宽相同，不需要生成转换指令
-        if (source_bits == target_bits) {
-            value.type = target_ir_type;
-        }
+            case semantic::CastKind::Trunc:
+                value = context.builder.createCast(IROpcode::Trunc, value, target_ir_type);
+                break;
 
-        // 扩展位宽，sext与zext
-        else if (source_bits < target_bits) {
+            case semantic::CastKind::ZeroExtend:
+                value = context.builder.createCast(IROpcode::ZExt, value, target_ir_type);
+                break;
 
-            IROpcode opcode = source_type.isSignedInteger() ? IROpcode::SExt : IROpcode::ZExt;
-            value = context.builder.createCast(
-                opcode,
-                value,
-                target_ir_type
-            );
-        }
-
-        // trunc保留低位
-        else {
-            value = context.builder.createCast(
-                IROpcode::Trunc,
-                value,
-                target_ir_type
-            );
+            case semantic::CastKind::SignExtend:
+                value = context.builder.createCast(IROpcode::SExt, value, target_ir_type);
+                break;
         }
 
         IRResult result;
@@ -705,8 +692,8 @@ namespace rx::ir{
         const ast::BinaryExpr& expr,
         FunctionContext& context
     ) {
-        const semantic::BinaryAdjustments& adjustments =
-            info_.binary_adjustments.at(expr.node_id);
+        const semantic::BinaryInfo& info =
+            info_.operations.getBinary(expr.node_id);
 
         // 先生成左操作数
         IRResult left = generateExpr(*expr.left, context);
@@ -809,17 +796,13 @@ namespace rx::ir{
         IRValue left_value = left.value;
         IRValue right_value = right.value;
 
-        left_value = emitValueDerefs(
-            left_value,
-            info_.expr_types.at(expr.left->node_id),
-            adjustments.left_derefs,
-            context
+        left_value = emitAdjustment(
+            left_value, expr.node_id,
+            semantic::AdjustmentRole::BinaryLeft, 0, context
         );
-        right_value = emitValueDerefs(
-            right_value,
-            info_.expr_types.at(expr.right->node_id),
-            adjustments.right_derefs,
-            context
+        right_value = emitAdjustment(
+            right_value, expr.node_id,
+            semantic::AdjustmentRole::BinaryRight, 0, context
         );
 
         IRValue value;
@@ -827,7 +810,7 @@ namespace rx::ir{
         IRPredicate predicate = IRPredicate::EQ;
 
         bool is_comparison = false;
-        bool is_signed = adjustments.is_signed;
+        bool is_signed = info.is_signed;
 
         switch (expr.op) {
 
@@ -970,7 +953,10 @@ namespace rx::ir{
         }
 
         context.builder.createRet(
-            emitReferenceCoercion(*expr.value, value.value, context)
+            emitAdjustment(
+                value.value, expr.node_id,
+                semantic::AdjustmentRole::ReturnValue, 0, context
+            )
         );
 
         return result;
@@ -1022,25 +1008,26 @@ namespace rx::ir{
         if (expr.op == ast::AssignmentOperator::Assign) {
             emitWrite(
                 place.place,
-                emitReferenceCoercion(*expr.value, right.value, context),
+                emitAdjustment(
+                    right.value, expr.node_id,
+                    semantic::AdjustmentRole::AssignmentValue, 0, context
+                ),
                 context
             );
 
             return IRResult();
         }
 
-        const semantic::AssignmentAdjustments& adjustments =
-            info_.assignment_adjustments.at(expr.node_id);
+        const semantic::AssignmentInfo& info =
+            info_.operations.getAssignment(expr.node_id);
 
-        IRValue right_value = emitValueDerefs(
-            right.value,
-            info_.expr_types.at(expr.value->node_id),
-            adjustments.right_derefs,
-            context
+        IRValue right_value = emitAdjustment(
+            right.value, expr.node_id,
+            semantic::AdjustmentRole::AssignmentValue, 0, context
         );
 
         IROpcode opcode = IROpcode::Add;
-        bool is_signed = adjustments.is_signed;
+        bool is_signed = info.is_signed;
 
         switch (expr.op) {
 
@@ -1178,7 +1165,7 @@ namespace rx::ir{
 
             const ast::PathExpr& path = static_cast<const ast::PathExpr&>(expr);
 
-            semantic::BindingId binding_id = info_.bindings.at(path.node_id);
+            semantic::BindingId binding_id = info_.symbols.getBindingId(path.node_id);
 
             result.place = context.locals.at(binding_id);
             result.has_place = true;
@@ -1211,7 +1198,7 @@ namespace rx::ir{
 
             result.place.address = pointer.value;
             result.place.type = lowerType(
-                info_.expr_types.at(expr.node_id)
+                info_.places.getDereference(expr.node_id).target_type
             );
 
             result.has_place = true;
@@ -1228,8 +1215,13 @@ namespace rx::ir{
                 throw std::runtime_error("emitPlace");
             }
 
-            semantic::Type base_type = info_.expr_types.at(field.base->node_id);
-            std::size_t derefs = info_.access_adjustments.at(expr.node_id).base_derefs;
+            semantic::Type base_type = info_.expressions.get(field.base->node_id).type;
+            const semantic::AdjustmentPlan* adjustment = info_.adjustments.findPlan(
+                expr.node_id, semantic::AdjustmentRole::FieldBase
+            );
+            std::size_t derefs = adjustment ? adjustment->steps.size() : 0;
+            const semantic::FieldAccessInfo& access =
+                info_.places.getFieldAccess(expr.node_id);
 
             IRValue base_address;
 
@@ -1294,7 +1286,7 @@ namespace rx::ir{
                 base_address = base.value;
 
                 for (std::size_t i = 0; i < derefs; ++i) {
-                    base_type = *base_type.inner;
+                    base_type = adjustment->steps[i].target_type;
                     if (i + 1 < derefs) {
                         base_address = context.builder.createLoad(
                             lowerType(base_type),
@@ -1304,35 +1296,7 @@ namespace rx::ir{
                 }
             }
 
-            // 查找结构体信息
-            const semantic::StructInfo* struct_info = nullptr;
-
-            for (const auto& entry : info_.structs) {
-
-                if (entry.second.name == base_type.struct_name) {
-                    struct_info = &entry.second;
-                    break;
-                }
-            }
-
-            if (!struct_info) {
-                throw std::runtime_error("emitPlace");
-            }
-
-            // 查找字段
-            const semantic::StructFieldInfo* field_info = nullptr;
-
-            for (const auto& item : struct_info->fields) {
-
-                if (item.name == field.field) {
-                    field_info = &item;
-                    break;
-                }
-            }
-
-            if (!field_info) {
-                throw std::runtime_error("emitPlace");
-            }
+            // 字段位置已经在SemanticInfo中保存，不再遍历结构体查找
 
             // GEP 索引，其中第0个是field_index
             IRValue zero;
@@ -1345,7 +1309,7 @@ namespace rx::ir{
             index.kind = IRValueKind::IntegerConstant;
             index.type.kind = IRTypeKind::Integer;
             index.type.bits = 32;
-            index.integer = static_cast<std::int64_t>(field_info->index);
+            index.integer = static_cast<std::int64_t>(access.field_index);
 
             result.place.address = context.builder.createGEP(
                 lowerType(base_type),
@@ -1353,7 +1317,7 @@ namespace rx::ir{
                 {zero, index}
             );
 
-            result.place.type = lowerType(field_info->type);
+            result.place.type = lowerType(access.field_type);
             result.has_place = true;
 
             return result;
@@ -1368,10 +1332,13 @@ namespace rx::ir{
                 throw std::runtime_error("emitPlace");
             }
 
-            semantic::Type base_type = info_.expr_types.at(index_expr.base->node_id);
-            const semantic::AccessAdjustments& adjustments = info_.access_adjustments.at(expr.node_id);
-            std::size_t derefs = adjustments.base_derefs;
-            if (adjustments.is_vec) {
+            semantic::Type base_type = info_.expressions.get(index_expr.base->node_id).type;
+            const semantic::AdjustmentPlan* adjustment = info_.adjustments.findPlan(
+                expr.node_id, semantic::AdjustmentRole::IndexBase
+            );
+            std::size_t derefs = adjustment ? adjustment->steps.size() : 0;
+            const semantic::IndexInfo& access = info_.places.getIndex(expr.node_id);
+            if (access.kind == semantic::IndexBaseKind::Vec) {
                 throw std::runtime_error("emitPlace");
             }
 
@@ -1439,7 +1406,7 @@ namespace rx::ir{
                 base_address = base.value;
 
                 for (std::size_t i = 0; i < derefs; ++i) {
-                    base_type = *base_type.inner;
+                    base_type = adjustment->steps[i].target_type;
                     if (i + 1 < derefs) {
                         base_address = context.builder.createLoad(
                             lowerType(base_type),
@@ -1480,7 +1447,7 @@ namespace rx::ir{
                 {zero, index.value}
             );
 
-            result.place.type = lowerType(*base_type.inner);
+            result.place.type = lowerType(access.element_type);
             result.has_place = true;
 
             return result;
@@ -1626,19 +1593,9 @@ namespace rx::ir{
         // Struct,逐个 Clone 字段
         if (type.isStruct()) {
 
-            const semantic::StructInfo* struct_info = nullptr;
-
-            for (const auto& entry : info_.structs) {
-
-                if (entry.second.name == type.struct_name) {
-                    struct_info = &entry.second;
-                    break;
-                }
-            }
-
-            if (!struct_info) {
-                throw std::runtime_error("emitClone");
-            }
+            const semantic::StructInfo& struct_info = info_.symbols.getStruct(
+                info_.symbols.getStructIdByName(type.struct_name)
+            );
 
             IRValue source_address = context.builder.createAlloca(ir_type);
 
@@ -1655,7 +1612,7 @@ namespace rx::ir{
             zero.type.bits = 32;
             zero.integer = 0;
 
-            for (const auto& field : struct_info->fields) {
+            for (const auto& field : struct_info.fields) {
 
                 IRType field_type = lowerType(field.type);
 

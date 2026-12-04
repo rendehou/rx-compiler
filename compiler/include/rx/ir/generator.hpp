@@ -158,6 +158,15 @@ namespace rx::ir {
 
 
         //辅助函数
+        // 按SemanticInfo中的AdjustmentPlan执行已经确定的隐式调整
+        IRValue emitAdjustment(
+            IRValue value,
+            ast::NodeId owner,
+            semantic::AdjustmentRole role,
+            std::size_t index,
+            FunctionContext& context
+        );
+
         // 取得一个表达式的存储位置
         PlaceResult emitPlace(
             const ast::Expr& expr,
