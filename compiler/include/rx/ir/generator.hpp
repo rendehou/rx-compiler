@@ -34,6 +34,9 @@ namespace rx::ir {
         std::unordered_map<semantic::FunctionSymbolId, FunctionId> symbol_functions_;
 
 
+        // 将一个已检查的用户函数签名收集到IRModule
+        void collectFunctionDeclaration(const ast::FunctionItem& function);
+
         // 第一遍收集函数签名、类型、常量等
         void collectDeclarations(const ast::Program& program);
 
@@ -175,6 +178,14 @@ namespace rx::ir {
             ast::NodeId owner,
             semantic::AdjustmentRole role,
             std::size_t index,
+            FunctionContext& context
+        );
+
+        // 按已保存的FieldBase或IndexBase调整取得对象地址
+        PlaceResult emitAccessBase(
+            const ast::Expr& expression,
+            ast::NodeId owner,
+            semantic::AdjustmentRole role,
             FunctionContext& context
         );
 

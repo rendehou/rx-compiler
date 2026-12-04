@@ -7,6 +7,9 @@
 
 namespace rx::ir{
 
+    bool isPlaceExpression(const ast::Expr& expr);
+
+
     IRGenerator::IRGenerator(const semantic::SemanticInfo& info) : info_(info) {}
 
     BlockId IRGenerator::currentBlock() const {
@@ -25,17 +28,22 @@ namespace rx::ir{
         return module_;
     }
 
-    void IRGenerator::generateFunctions(
-        const ast::Program& program
-    ) {
+    // 第二遍：顶层函数和impl方法的函数体均只生成一次。
+    void IRGenerator::generateFunctions(const ast::Program& program) {
         for (const auto& item : program.items) {
-            auto function = std::dynamic_pointer_cast<ast::FunctionItem>(item);
-            if (!function) {
-                continue;
+            if (auto function = std::dynamic_pointer_cast<ast::FunctionItem>(item)) {
+                generateFunction(*function, functions_.at(function->node_id));
             }
-            FunctionId id = functions_.at(function->node_id);
-
-            generateFunction(*function, id);
+            else if (auto impl = std::dynamic_pointer_cast<ast::ImplItem>(item)) {
+                for (const auto& member : impl->items) {
+                    if (!member) continue;
+                    const auto* function =
+                        std::get_if<std::shared_ptr<ast::FunctionItem>>(&member->value);
+                    if (function && *function) {
+                        generateFunction(**function, functions_.at((*function)->node_id));
+                    }
+                }
+            }
         }
     }
 
@@ -352,91 +360,61 @@ namespace rx::ir{
     }
 
 
-    void IRGenerator::collectDeclarations(
-        const ast::Program& program
-    ) {
-        // 清空上一轮生成的数据,ir程序可能多轮
-        functions_.clear();
-        module_.type_defs.clear();
-        module_.functions.clear();
-        module_.globals.clear();
+    // 第一遍：声明函数签名，分配语义FunctionSymbolId到IR FunctionId的映射。
+    void IRGenerator::collectFunctionDeclaration(const ast::FunctionItem& function) {
+        const semantic::FunctionInfo& info = info_.symbols.getFunctionByNode(function.node_id);
 
-        // 收集结构体类型定义
-        for (const auto& item : program.items) {
-
-            auto structure = std::dynamic_pointer_cast<ast::StructItem>(item);
-
-            if (!structure) {
-                continue;
-            }
-
-            IRTypeDef type_def;
-            type_def.name = structure->name;
-
-            // 收集结构体字段类型
-            for (const auto& field : structure->fields) {
-
-                semantic::Type field_type = 
-                semantic::resolveType(
-                        field->type,
-                        structure->name
-                    );
-
-                type_def.fields.push_back(
-                    lowerType(field_type)
-                );
-            }
-
-            module_.type_defs.push_back(type_def);
+        IRFunction ir_function;
+        ir_function.name = info.name;
+        if (info.owner_struct_id != semantic::InvalidStructId) {
+            const semantic::StructInfo& owner = info_.symbols.getStruct(info.owner_struct_id);
+            ir_function.name = owner.name + "__" + info.name;
         }
-
-        // 收集普通函数签名
-        for (const auto& item : program.items) {
-
-            auto function = std::dynamic_pointer_cast<ast::FunctionItem>(item);
-
-            if (!function) {
-                continue;
-            }
-
-            IRFunction ir_function;
-
-            // 保存函数名称
-            ir_function.name = function->name;
-
-            // 解析返回类型
-            semantic::Type return_type = function->return_type
-                ? semantic::resolveType(function->return_type)
-                : semantic::Type::makeUnit();
-
-            ir_function.return_type = lowerType(return_type);
-
-            // 收集参数
-            for (std::size_t i = 0; i < function->parameters.size(); ++i) {
-
-                const auto& parameter = function->parameters[i];
-
-                semantic::Type parameter_type = semantic::resolveType(parameter->type);
-
-                IRValue ir_parameter;
-                ir_parameter.kind = IRValueKind::Parameter;
-                ir_parameter.type = lowerType(parameter_type);
-                ir_parameter.id = i;
-
-                ir_function.parameters.push_back(ir_parameter);
-            }
-
-            // 分配 FunctionId
-            FunctionId id = module_.functions.size();
-
-            // 记录 AST 函数和 IR 函数的对应关系
-            functions_[function->node_id] = id;
-
-            // 保存函数
-            module_.functions.push_back(ir_function);
+        ir_function.return_type = lowerType(info.return_type);
+        for (std::size_t i = 0; i < info.parameter_types.size(); ++i) {
+            IRValue parameter;
+            parameter.kind = IRValueKind::Parameter;
+            parameter.id = i;
+            parameter.type = lowerType(info.parameter_types[i]);
+            ir_function.parameters.push_back(parameter);
         }
+        FunctionId id = module_.functions.size();
+        functions_[function.node_id] = id;
+        symbol_functions_[info.id] = id;
+        module_.functions.push_back(ir_function);
     }
 
+    void IRGenerator::collectDeclarations(const ast::Program& program) {
+        functions_.clear();
+        symbol_functions_.clear();
+        module_ = IRModule();
+
+        for (const auto& item : program.items) {
+            auto structure = std::dynamic_pointer_cast<ast::StructItem>(item);
+            if (!structure) continue;
+            const semantic::StructInfo& info = info_.symbols.getStructByNode(structure->node_id);
+            IRTypeDef definition;
+            definition.name = info.name;
+            for (const semantic::StructFieldInfo& field : info.fields) {
+                definition.fields.push_back(lowerType(field.type));
+            }
+            module_.type_defs.push_back(definition);
+        }
+
+        for (const auto& item : program.items) {
+            if (auto function = std::dynamic_pointer_cast<ast::FunctionItem>(item)) {
+                collectFunctionDeclaration(*function);
+            }
+            else if (auto impl = std::dynamic_pointer_cast<ast::ImplItem>(item)) {
+                for (const auto& member : impl->items) {
+                    if (!member) continue;
+                    const auto* function =
+                        std::get_if<std::shared_ptr<ast::FunctionItem>>(&member->value);
+                    if (function && *function) collectFunctionDeclaration(**function);
+                }
+            }
+        }
+    }
 
     IRResult IRGenerator::generateInteger(
         const ast::IntegerExpr& expr,
@@ -550,17 +528,31 @@ namespace rx::ir{
         const ast::PathExpr& expr,
         FunctionContext& context
     ) {
-        // 根据 NodeId 找到 BindingId
-        semantic::BindingId binding_id =
-            info_.symbols.getBindingId(expr.node_id);
-
-        // 根据 BindingId 获取变量存储位置
-        const IRPlace& place = context.locals.at(binding_id);
-
-        // 读取变量的值
-        return emitRead(place, context);
+        // 由Checker已解析好的PathResolution决定变量还是常量。
+        const semantic::PathResolution& path = info_.symbols.getPathResolution(expr.node_id);
+        if (path.kind == semantic::PathResolutionKind::Binding) {
+            const IRPlace& place = context.locals.at(path.binding_id);
+            if (place.type.kind == IRTypeKind::Void) return IRResult();
+            return emitRead(place, context);
+        }
+        if (path.kind == semantic::PathResolutionKind::Constant ||
+            path.kind == semantic::PathResolutionKind::AssociatedConstant) {
+            const semantic::ConstantInfo& info = info_.symbols.getConstant(path.constant_id);
+            if (!info.has_value) throw std::runtime_error("generatePath constant");
+            if (info.type.isUnit()) return IRResult();
+            if (!info.type.isInteger() && !info.type.isBool())
+                throw std::runtime_error("generatePath constant type");
+            IRResult result;
+            result.has_value = true;
+            result.value.kind = IRValueKind::IntegerConstant;
+            result.value.type = lowerType(info.type);
+            result.value.integer = info.type.isBool() ? (info.value.bool_value ? 1 : 0) :
+                (info.type.isSignedInteger() ? info.value.signed_value :
+                     static_cast<std::int64_t>(info.value.unsigned_value));
+            return result;
+        }
+        throw std::runtime_error("generatePath");
     }
-
 
     IRResult IRGenerator::generateLet(
         const ast::LetStatement& statement,
@@ -1188,325 +1180,129 @@ namespace rx::ir{
 
 
 
+    // 将结构体/数组基表达式变成目标对象地址；解引用步骤完全来自SemanticInfo。
+    PlaceResult IRGenerator::emitAccessBase(
+        const ast::Expr& expression,
+        ast::NodeId owner,
+        semantic::AdjustmentRole role,
+        FunctionContext& context
+    ) {
+        const semantic::AdjustmentPlan* plan = info_.adjustments.findPlan(owner, role);
+        if (!plan || plan->steps.empty()) {
+            if (isPlaceExpression(expression)) return emitPlace(expression, context);
+            IRResult base = generateExpr(expression, context);
+            PlaceResult result;
+            result.falls_through = base.falls_through;
+            if (!base.falls_through) return result;
+            if (!base.has_value) throw std::runtime_error("emitAccessBase");
+            const semantic::Type& type = info_.expressions.get(expression.node_id).type;
+            IRValue address = context.builder.createAlloca(lowerType(type));
+            context.builder.createStore(base.value, address);
+            result.place.address = address;
+            result.place.type = lowerType(type);
+            result.has_place = true;
+            return result;
+        }
+
+        IRResult base = generateExpr(expression, context);
+        PlaceResult result;
+        result.falls_through = base.falls_through;
+        if (!base.falls_through) return result;
+        if (!base.has_value) throw std::runtime_error("emitAccessBase");
+        IRValue address = base.value;
+        for (std::size_t i = 0; i < plan->steps.size(); ++i) {
+            const semantic::AdjustmentStep& step = plan->steps[i];
+            if (step.kind != semantic::AdjustmentKind::Deref)
+                throw std::runtime_error("emitAccessBase adjustment");
+            if (i + 1 < plan->steps.size()) {
+                address = context.builder.createLoad(lowerType(step.target_type), address);
+            }
+        }
+        result.place.address = address;
+        result.place.type = lowerType(plan->target_type);
+        result.has_place = true;
+        return result;
+    }
+
     PlaceResult IRGenerator::emitPlace(
         const ast::Expr& expr,
         FunctionContext& context
     ) {
         PlaceResult result;
 
-        // 普通变量
         if (expr.category == ast::NodeKind::PathExpr) {
-
-            const ast::PathExpr& path = static_cast<const ast::PathExpr&>(expr);
-
-            semantic::BindingId binding_id = info_.symbols.getBindingId(path.node_id);
-
-            result.place = context.locals.at(binding_id);
+            const semantic::PathResolution& resolution =
+                info_.symbols.getPathResolution(expr.node_id);
+            if (resolution.kind != semantic::PathResolutionKind::Binding)
+                throw std::runtime_error("emitPlace path");
+            result.place = context.locals.at(resolution.binding_id);
             result.has_place = true;
-
             return result;
         }
 
-        // 解引用
         if (expr.category == ast::NodeKind::UnaryExpr) {
-
             const ast::UnaryExpr& unary = static_cast<const ast::UnaryExpr&>(expr);
-
-            if (unary.op != ast::UnaryOperator::Dereference || !unary.operand) {
-                throw std::runtime_error("emitPlace");
-            }
-
-            IRResult pointer = generateExpr(
-                *unary.operand,
-                context
-            );
-
-            if (!pointer.falls_through) {
-                result.falls_through = false;
-                return result;
-            }
-
-            if (!pointer.has_value || pointer.value.type.kind != IRTypeKind::Pointer) {
-                throw std::runtime_error("emitPlace");
-            }
-
+            if (unary.op != ast::UnaryOperator::Dereference)
+                throw std::runtime_error("emitPlace unary");
+            IRResult pointer = generateExpr(*unary.operand, context);
+            result.falls_through = pointer.falls_through;
+            if (!pointer.falls_through) return result;
+            if (!pointer.has_value || pointer.value.type.kind != IRTypeKind::Pointer)
+                throw std::runtime_error("emitPlace deref");
             result.place.address = pointer.value;
-            result.place.type = lowerType(
-                info_.expressions.get(expr.node_id).type
-            );
-
+            result.place.type = lowerType(info_.places.getDereference(expr.node_id).target_type);
             result.has_place = true;
-
             return result;
         }
 
-        // 结构体字段
         if (expr.category == ast::NodeKind::FieldAccessExpr) {
-
             const ast::FieldAccessExpr& field = static_cast<const ast::FieldAccessExpr&>(expr);
+            const semantic::FieldAccessInfo& info = info_.places.getFieldAccess(expr.node_id);
+            PlaceResult base = emitAccessBase(*field.base, expr.node_id,
+                semantic::AdjustmentRole::FieldBase, context);
+            if (!base.falls_through) return base;
+            if (!base.has_place) throw std::runtime_error("emitPlace field");
 
-            if (!field.base) {
-                throw std::runtime_error("emitPlace");
-            }
-
-            semantic::Type base_type = info_.expressions.get(field.base->node_id).type;
-            std::size_t derefs = info_.access_adjustments.at(expr.node_id).base_derefs;
-
-            IRValue base_address;
-
-            // 直接访问结构体
-            if (derefs == 0) {
-
-                if (isPlaceExpression(*field.base)) {
-
-                    PlaceResult base = emitPlace(
-                        *field.base,
-                        context
-                    );
-
-                    if (!base.falls_through) {
-                        return base;
-                    }
-
-                    base_address = base.place.address;
-                }
-                else {
-                    IRResult base = generateExpr(
-                        *field.base,
-                        context
-                    );
-
-                    if (!base.falls_through) {
-                        result.falls_through = false;
-                        return result;
-                    }
-
-                    if (!base.has_value) {
-                        throw std::runtime_error("emitPlace");
-                    }
-
-                    base_address = context.builder.createAlloca(
-                        lowerType(base_type)
-                    );
-
-                    context.builder.createStore(
-                        base.value,
-                        base_address
-                    );
-                }
-            }
-            else {
-
-                // 引用或 Box 自动解引用
-                IRResult base = generateExpr(
-                    *field.base,
-                    context
-                );
-
-                if (!base.falls_through) {
-                    result.falls_through = false;
-                    return result;
-                }
-
-                if (!base.has_value || base.value.type.kind != IRTypeKind::Pointer) {
-                    throw std::runtime_error("emitPlace");
-                }
-
-                base_address = base.value;
-
-                for (std::size_t i = 0; i < derefs; ++i) {
-                    base_type = *base_type.inner;
-                    if (i + 1 < derefs) {
-                        base_address = context.builder.createLoad(
-                            lowerType(base_type),
-                            base_address
-                        );
-                    }
-                }
-            }
-
-            // 查找结构体信息
-            const semantic::StructInfo* struct_info = nullptr;
-
-            for (const auto& entry : info_.structs) {
-
-                if (entry.second.name == base_type.struct_name) {
-                    struct_info = &entry.second;
-                    break;
-                }
-            }
-
-            if (!struct_info) {
-                throw std::runtime_error("emitPlace");
-            }
-
-            // 查找字段
-            const semantic::StructFieldInfo* field_info = nullptr;
-
-            for (const auto& item : struct_info->fields) {
-
-                if (item.name == field.field) {
-                    field_info = &item;
-                    break;
-                }
-            }
-
-            if (!field_info) {
-                throw std::runtime_error("emitPlace");
-            }
-
-            // GEP 索引，其中第0个是field_index
             IRValue zero;
             zero.kind = IRValueKind::IntegerConstant;
             zero.type.kind = IRTypeKind::Integer;
             zero.type.bits = 32;
             zero.integer = 0;
-
-            IRValue index;
-            index.kind = IRValueKind::IntegerConstant;
-            index.type.kind = IRTypeKind::Integer;
-            index.type.bits = 32;
-            index.integer = static_cast<std::int64_t>(field_info->index);
-
-            result.place.address = context.builder.createGEP(
-                lowerType(base_type),
-                base_address,
-                {zero, index}
-            );
-
-            result.place.type = lowerType(field_info->type);
+            IRValue field_index = zero;
+            field_index.integer = static_cast<std::int64_t>(info.field_index);
+            result.place.address = context.builder.createGEP(lowerType(info.base_type),
+                base.place.address, {zero, field_index});
+            result.place.type = lowerType(info.field_type);
             result.has_place = true;
-
             return result;
         }
 
-        // 数组索引
         if (expr.category == ast::NodeKind::IndexExpr) {
-
             const ast::IndexExpr& index_expr = static_cast<const ast::IndexExpr&>(expr);
+            const semantic::IndexInfo& info = info_.places.getIndex(expr.node_id);
+            if (info.kind == semantic::IndexBaseKind::Vec)
+                throw std::runtime_error("emitPlace Vec runtime not implemented");
+            PlaceResult base = emitAccessBase(*index_expr.base, expr.node_id,
+                semantic::AdjustmentRole::IndexBase, context);
+            if (!base.falls_through) return base;
+            if (!base.has_place) throw std::runtime_error("emitPlace index");
 
-            if (!index_expr.base || !index_expr.index) {
-                throw std::runtime_error("emitPlace");
-            }
-
-            semantic::Type base_type = info_.expressions.get(index_expr.base->node_id).type;
-            const semantic::AccessAdjustments& adjustments = info_.access_adjustments.at(expr.node_id);
-            std::size_t derefs = adjustments.base_derefs;
-            if (adjustments.is_vec) {
-                throw std::runtime_error("emitPlace");
-            }
-
-            IRValue base_address;
-
-            // 直接访问数组
-            if (derefs == 0) {
-
-                if (isPlaceExpression(*index_expr.base)) {
-
-                    PlaceResult base = emitPlace(
-                        *index_expr.base,
-                        context
-                    );
-
-                    if (!base.falls_through) {
-                        return base;
-                    }
-
-                    base_address = base.place.address;
-                }
-                else {
-
-                    IRResult base = generateExpr(
-                        *index_expr.base,
-                        context
-                    );
-
-                    if (!base.falls_through) {
-                        result.falls_through = false;
-                        return result;
-                    }
-
-                    if (!base.has_value) {
-                        throw std::runtime_error("emitPlace");
-                    }
-
-                    base_address = context.builder.createAlloca(
-                        lowerType(base_type)
-                    );
-
-                    context.builder.createStore(
-                        base.value,
-                        base_address
-                    );
-                }
-            }
-            else {
-
-                // 处理引用或 Box 指向的数组
-                IRResult base = generateExpr(
-                    *index_expr.base,
-                    context
-                );
-
-                if (!base.falls_through) {
-                    result.falls_through = false;
-                    return result;
-                }
-
-                if (!base.has_value || base.value.type.kind != IRTypeKind::Pointer) {
-                    throw std::runtime_error("emitPlace");
-                }
-
-                base_address = base.value;
-
-                for (std::size_t i = 0; i < derefs; ++i) {
-                    base_type = *base_type.inner;
-                    if (i + 1 < derefs) {
-                        base_address = context.builder.createLoad(
-                            lowerType(base_type),
-                            base_address
-                        );
-                    }
-                }
-            }
-
-            if (!base_type.inner) {
-                throw std::runtime_error("emitPlace");
-            }
-
-            // 生成索引
-            IRResult index = generateExpr(
-                *index_expr.index,
-                context
-            );
-
-            if (!index.falls_through) {
-                result.falls_through = false;
-                return result;
-            }
-
-            if (!index.has_value) {
-                throw std::runtime_error("emitPlace");
-            }
-
+            IRResult index = generateAdjustedExpr(*index_expr.index, expr.node_id,
+                semantic::AdjustmentRole::IndexValue, 0, context);
+            result.falls_through = index.falls_through;
+            if (!index.falls_through) return result;
+            if (!index.has_value) throw std::runtime_error("emitPlace index");
             IRValue zero;
             zero.kind = IRValueKind::IntegerConstant;
             zero.type.kind = IRTypeKind::Integer;
             zero.type.bits = 32;
             zero.integer = 0;
-
-            result.place.address = context.builder.createGEP(
-                lowerType(base_type),
-                base_address,
-                {zero, index.value}
-            );
-
-            result.place.type = lowerType(*base_type.inner);
+            result.place.address = context.builder.createGEP(lowerType(info.container_type),
+                base.place.address, {zero, index.value});
+            result.place.type = lowerType(info.element_type);
             result.has_place = true;
-
             return result;
         }
-
         throw std::runtime_error("emitPlace");
     }
 
@@ -1647,19 +1443,10 @@ namespace rx::ir{
         // Struct,逐个 Clone 字段
         if (type.isStruct()) {
 
-            const semantic::StructInfo* struct_info = nullptr;
-
-            for (const auto& entry : info_.structs) {
-
-                if (entry.second.name == type.struct_name) {
-                    struct_info = &entry.second;
-                    break;
-                }
-            }
-
-            if (!struct_info) {
-                throw std::runtime_error("emitClone");
-            }
+            const semantic::StructInfo& resolved_struct = info_.symbols.getStruct(
+                info_.symbols.getStructIdByName(type.struct_name)
+            );
+            const semantic::StructInfo* struct_info = &resolved_struct;
 
             IRValue source_address = context.builder.createAlloca(ir_type);
 
