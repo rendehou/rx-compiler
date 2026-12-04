@@ -1,6 +1,7 @@
 #include "rx/ir/generator.hpp"
 #include <stdexcept>
 #include <cstdint>
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <vector>
@@ -631,9 +632,16 @@ namespace rx::ir{
 
         IRType type = lowerType(variable_type);
 
-        // Unit没有可分配的IR存储类型
+        // Unit本身不占存储空间；初始化表达式仍需要执行副作用。
         if (type.kind == IRTypeKind::Void) {
-            throw std::runtime_error("generateLet");
+            if (statement.initializer) {
+                IRResult initializer = generateExpr(*statement.initializer, context);
+                if (!initializer.falls_through) return initializer;
+            }
+            IRPlace unit_place;
+            unit_place.type = type;
+            context.locals[binding_id] = unit_place;
+            return IRResult();
         }
 
         // 生成初始化表达式
@@ -1633,6 +1641,152 @@ namespace rx::ir{
             return result;
         }
         throw std::runtime_error("emitPlace");
+    }
+
+    // Aggregates直接使用Checker记录的元素类型、长度和结构体字段编号。
+    IRResult IRGenerator::generateArrayList(
+        const ast::ArrayListExpr& expr,
+        FunctionContext& context
+    ) {
+        const semantic::ArrayInfo& info = info_.aggregates.getArray(expr.node_id);
+        IRType array_type = lowerType(info_.expressions.get(expr.node_id).type);
+        if (info.length != expr.elements.size() || array_type.kind != IRTypeKind::Array)
+            throw std::runtime_error("generateArrayList");
+        IRResult result;
+        result.has_value = true;
+        if (info.length == 0) {
+            result.value.kind = IRValueKind::ZeroInitializer;
+            result.value.type = array_type;
+            return result;
+        }
+        IRValue address = context.builder.createAlloca(array_type);
+        for (std::size_t i = 0; i < expr.elements.size(); ++i) {
+            IRResult element = generateAdjustedExpr(*expr.elements[i], expr.node_id,
+                semantic::AdjustmentRole::ArrayElement, i, context);
+            if (!element.falls_through) return element;
+            if (!element.has_value) throw std::runtime_error("generateArrayList element");
+
+            IRValue zero;
+            zero.kind = IRValueKind::IntegerConstant;
+            zero.type.kind = IRTypeKind::Integer;
+            zero.type.bits = 32;
+            zero.integer = 0;
+            IRValue index = zero;
+            index.integer = static_cast<std::int64_t>(i);
+            IRValue slot = context.builder.createGEP(array_type, address, {zero, index});
+            context.builder.createStore(element.value, slot);
+        }
+        result.value = context.builder.createLoad(array_type, address);
+        return result;
+    }
+
+    IRResult IRGenerator::generateArrayRepeat(
+        const ast::ArrayRepeatExpr& expr,
+        FunctionContext& context
+    ) {
+        const semantic::ArrayInfo& info = info_.aggregates.getArray(expr.node_id);
+        IRType array_type = lowerType(info_.expressions.get(expr.node_id).type);
+        if (!info.is_repeat || array_type.kind != IRTypeKind::Array)
+            throw std::runtime_error("generateArrayRepeat");
+        IRResult element = generateAdjustedExpr(*expr.element, expr.node_id,
+            semantic::AdjustmentRole::ArrayRepeatElement, 0, context);
+        if (!element.falls_through) return element;
+        IRResult result;
+        result.has_value = true;
+        if (info.length == 0) {
+            result.value.kind = IRValueKind::ZeroInitializer;
+            result.value.type = array_type;
+            return result;
+        }
+        if (!element.has_value) throw std::runtime_error("generateArrayRepeat element");
+        IRValue address = context.builder.createAlloca(array_type);
+        IRValue zero;
+        zero.kind = IRValueKind::IntegerConstant;
+        zero.type.kind = IRTypeKind::Integer;
+        zero.type.bits = 32;
+        zero.integer = 0;
+        for (std::uint64_t i = 0; i < info.length; ++i) {
+            IRValue index = zero;
+            index.integer = static_cast<std::int64_t>(i);
+            IRValue slot = context.builder.createGEP(array_type, address, {zero, index});
+            context.builder.createStore(element.value, slot);
+        }
+        result.value = context.builder.createLoad(array_type, address);
+        return result;
+    }
+
+    IRResult IRGenerator::generateStructInit(
+        const ast::StructInitExpr& expr,
+        FunctionContext& context
+    ) {
+        const semantic::StructInitInfo& info = info_.aggregates.getStructInit(expr.node_id);
+        const semantic::StructInfo& structure = info_.symbols.getStruct(info.struct_id);
+        IRType struct_type = lowerType(semantic::Type::makeStruct(structure.name));
+        if (info.fields.size() != expr.fields.size())
+            throw std::runtime_error("generateStructInit fields");
+        IRValue address = context.builder.createAlloca(struct_type);
+        for (std::size_t i = 0; i < info.fields.size(); ++i) {
+            const semantic::StructInitFieldInfo& field = info.fields[i];
+            if (!expr.fields[i] || !expr.fields[i]->value ||
+                expr.fields[i]->value->node_id != field.value_node)
+                throw std::runtime_error("generateStructInit mapping");
+            IRResult value = generateAdjustedExpr(*expr.fields[i]->value, expr.node_id,
+                semantic::AdjustmentRole::StructFieldValue, field.field_index, context);
+            if (!value.falls_through) return value;
+            if (!value.has_value) throw std::runtime_error("generateStructInit value");
+
+            IRValue zero;
+            zero.kind = IRValueKind::IntegerConstant;
+            zero.type.kind = IRTypeKind::Integer;
+            zero.type.bits = 32;
+            zero.integer = 0;
+            IRValue index = zero;
+            index.integer = static_cast<std::int64_t>(field.field_index);
+            IRValue slot = context.builder.createGEP(struct_type, address, {zero, index});
+            context.builder.createStore(value.value, slot);
+        }
+        IRResult result;
+        result.has_value = true;
+        result.value = context.builder.createLoad(struct_type, address);
+        return result;
+    }
+
+    // RV32布局的存储尺寸与对齐，仅供IR布局使用，不再检查语义合法性。
+    std::size_t IRGenerator::alignOf(const semantic::Type& type) {
+        if (type.isBool()) return 1;
+        if (type.isInteger() || type.isReference() || type.isBox() || type.isVec()) return 4;
+        if (type.isUnit()) return 1;
+        if (type.isArray() && type.inner) return alignOf(*type.inner);
+        if (type.isStruct()) {
+            const semantic::StructInfo& info = info_.symbols.getStruct(
+                info_.symbols.getStructIdByName(type.struct_name));
+            std::size_t maximum = 1;
+            for (const semantic::StructFieldInfo& field : info.fields)
+                maximum = std::max(maximum, alignOf(field.type));
+            return maximum;
+        }
+        throw std::runtime_error("alignOf");
+    }
+
+    std::size_t IRGenerator::sizeOf(const semantic::Type& type) {
+        if (type.isBool()) return 1;
+        if (type.isUnit()) return 0;
+        if (type.isInteger() || type.isReference() || type.isBox() || type.isVec()) return 4;
+        if (type.isArray() && type.inner)
+            return static_cast<std::size_t>(type.array_length) * sizeOf(*type.inner);
+        if (type.isStruct()) {
+            const semantic::StructInfo& info = info_.symbols.getStruct(
+                info_.symbols.getStructIdByName(type.struct_name));
+            std::size_t offset = 0;
+            for (const semantic::StructFieldInfo& field : info.fields) {
+                std::size_t alignment = alignOf(field.type);
+                offset = (offset + alignment - 1) / alignment * alignment;
+                offset += sizeOf(field.type);
+            }
+            std::size_t alignment = alignOf(type);
+            return (offset + alignment - 1) / alignment * alignment;
+        }
+        throw std::runtime_error("sizeOf");
     }
 
     IRResult IRGenerator::emitRead(
