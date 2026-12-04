@@ -2800,13 +2800,13 @@ namespace rx::semantic {
                 }
             }
         }
-        TraitInfo trait_info;
-        trait_info.has_copy = has_copy;
-        trait_info.has_clone = has_clone;
-        trait_info.has_partial_eq = has_partial_eq;
-        trait_info.has_eq = has_eq;
+        TraitInfo traits;
+        traits.has_copy = has_copy;
+        traits.has_clone = has_clone;
+        traits.has_partial_eq = has_partial_eq;
+        traits.has_eq = has_eq;
         info_.aggregates.setTraits(
-            info_.symbols.getStructId(structure->node_id), trait_info
+            info_.symbols.getStructId(structure->node_id), traits
         );
         return true;
     }
