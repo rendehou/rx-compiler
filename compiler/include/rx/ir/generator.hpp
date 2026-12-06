@@ -158,6 +158,30 @@ namespace rx::ir {
 
 
         //辅助函数
+        // 将 SemanticInfo 中保存的隐式调整交给 Builder 执行
+        IRValue emitAdjustments(
+            IRValue value,
+            const semantic::AdjustmentPlan* plan,
+            FunctionContext& context
+        );
+
+        IRResult emitOperand(
+            const ast::Expr& expr,
+            ast::NodeId owner,
+            semantic::AdjustmentRole role,
+            std::size_t index,
+            FunctionContext& context
+        );
+
+        PlaceResult emitBasePlace(
+            const ast::Expr& expr,
+            ast::NodeId owner,
+            semantic::AdjustmentRole role,
+            FunctionContext& context
+        );
+
+        IRValue integerConstant(std::int64_t number);
+
         // 取得一个表达式的存储位置
         PlaceResult emitPlace(
             const ast::Expr& expr,
