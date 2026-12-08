@@ -9,7 +9,7 @@ namespace rx::ir{
 
     IRModule IRGenerator::generateProgram(
         const ast::Program& program
-    ) {
+    ) { //同样的，第一遍收集声明，第二遍generate
 
         collectDeclarations(program);
 
@@ -93,6 +93,33 @@ namespace rx::ir{
         }
     }
 
+    // 生成一条语句，包括变量声明
+    IRResult IRGenerator::generateStatement(
+        const ast::Statement& statement,
+        FunctionContext& context
+    ) {
+        
+        if (statement.category == ast::NodeKind::EmptyStatement) {
+            return IRResult();
+        }
+
+        // let语句
+        if (statement.category == ast::NodeKind::LetStatement) {
+            return generateLet(
+                static_cast<const ast::LetStatement&>(statement), context
+            );
+        }
+
+        // 表达式语句生成表达式
+        const ast::ExpressionStatement& expression = static_cast<const ast::ExpressionStatement&>(statement);
+        IRResult result = generateExpr(*expression.expression, context);
+
+        if (!result.falls_through) {
+            return result;
+        }
+        return IRResult();
+    }
+
     IRResult IRGenerator::generateBlock(
         const ast::Block& block,
         FunctionContext& context
@@ -105,7 +132,7 @@ namespace rx::ir{
                 context
             );
 
-            // return、break 等导致无法继续执行
+            // 执行后表达式结束，不继续进行
             if (!result.falls_through) {
                 return result;
             }
@@ -119,7 +146,6 @@ namespace rx::ir{
             );
         }
 
-        // 没有末尾表达式，结果为 Unit
         return IRResult();
     }
 
@@ -1387,4 +1413,371 @@ namespace rx::ir{
         // (Box和Vec需要Runtime) TBD
         throw std::runtime_error("emitClone");
     }
+
+
+
+
+    // 生成数组列表，例如 [1, 2, 3]
+    IRResult IRGenerator::generateArrayList(
+        const ast::ArrayListExpr& expr,
+        FunctionContext& context
+    ) {
+        // 数组的完整类型已经在 Semantic 阶段确定
+        IRType type = lowerType(info_.expressions.get(expr.node_id).type);
+        IRValue address = context.builder.createAlloca(type);
+
+        // 按源码顺序生成每个元素，并写入数组相应位置
+        for (std::size_t i = 0; i < expr.elements.size(); ++i) {
+            IRResult element = emitOperand(
+                *expr.elements[i], expr.node_id,
+                semantic::AdjustmentRole::ArrayElement, i, context
+            );
+            if (!element.falls_through) return element;
+
+            IRValue index = integerConstant(static_cast<std::int64_t>(i));
+            IRValue element_address = context.builder.createGEP(
+                type, address, {integerConstant(0), index}
+            );
+            context.builder.createStore(element.value, element_address);
+        }
+
+        // 从临时存储位置取出完整数组值，作为表达式结果
+        IRPlace place;
+        place.address = address;
+        place.type = type;
+        return emitRead(place, context);
+    }
+
+
+    // 生成重复元素的数组
+    IRResult IRGenerator::generateArrayRepeat(
+        const ast::ArrayRepeatExpr& expr,
+        FunctionContext& context
+    ) {
+        // 读取长度
+        const semantic::ArrayInfo& info = info_.aggregates.getArray(expr.node_id);
+
+        // 重复元素只求值一次，之后把它复制到各个位置
+        IRResult element = emitOperand(
+            *expr.element, expr.node_id,
+            semantic::AdjustmentRole::ArrayRepeatElement, 0, context
+        );
+        if (!element.falls_through) return element;
+
+        IRType type = lowerType(info_.expressions.get(expr.node_id).type);
+        IRValue address = context.builder.createAlloca(type);
+
+        for (std::uint64_t i = 0; i < info.length; ++i) {
+            IRValue index = integerConstant(static_cast<std::int64_t>(i));
+            IRValue element_address = context.builder.createGEP(
+                type, address, {integerConstant(0), index}
+            );
+            context.builder.createStore(element.value, element_address);
+        }
+
+        // 返回构造好的数组值
+        IRPlace place;
+        place.address = address;
+        place.type = type;
+        return emitRead(place, context);
+    }
+
+
+    // 生成结构体初始化，例如 Point{x: 1, y: 2}
+    IRResult IRGenerator::generateStructInit(
+        const ast::StructInitExpr& expr,
+        FunctionContext& context
+    ) {
+        // 读取结构体名称的储存位置
+        const semantic::StructInitInfo& info = info_.aggregates.getStructInit(expr.node_id);
+        IRType type = lowerType(info_.expressions.get(expr.node_id).type);
+        IRValue address = context.builder.createAlloca(type);
+
+        // 按源码顺序求字段值，按字段定义的顺序写入结构体
+        for (std::size_t i = 0; i < info.fields.size(); ++i) {
+
+            const semantic::StructInitFieldInfo& field = info.fields[i];
+            IRResult value = emitOperand(
+                *expr.fields[i]->value, expr.node_id,
+                semantic::AdjustmentRole::StructFieldValue,
+                field.field_index, context
+            );
+            if (!value.falls_through) return value;
+
+            IRValue index = integerConstant(
+                static_cast<std::int64_t>(field.field_index)
+            );
+            IRValue field_address = context.builder.createGEP(
+                type, address, {integerConstant(0), index}
+            );
+            context.builder.createStore(value.value, field_address);
+        }
+
+        
+        IRPlace place;
+        place.address = address;
+        place.type = type;
+        return emitRead(place, context);
+    }
+
+    IRResult IRGenerator::generateIf(
+        const ast::IfExpr& expr,
+        FunctionContext& context
+    ) {
+        
+        const semantic::IfInfo& info = info_.control_flow.getIf(expr.node_id);
+
+        // if 条件本身可能发散，例如条件可能存在return
+        IRResult condition = generateExpr(*expr.condition, context);
+        if (!condition.falls_through) return condition;
+
+        // 使用公共内存槽消去phi，注意到只需要对两个分支存储在同一个位置即可
+        bool has_merge = info.then_can_complete || info.else_can_complete;
+        IRType result_type = lowerType(info.result_type);
+
+        bool has_value = has_merge && result_type.kind != IRTypeKind::Void;
+        IRValue result_slot;//公共内存槽
+
+        if (has_value) {
+            result_slot = context.builder.createAlloca(result_type);
+        }
+
+        // 创建then、else基本块
+        BlockId then_block = context.builder.createBlock("if.then");
+        BlockId else_block = 0;
+        if (info.has_else) {
+            else_block = context.builder.createBlock("if.else");
+        }
+
+        BlockId merge_block = 0;
+        if (has_merge) {
+            merge_block = context.builder.createBlock("if.end");
+        }
+
+        // 没有 else 时直接进入合并块
+        if (info.has_else) {
+            context.builder.createCondBr(
+                condition.value, then_block, else_block
+            );
+        }
+        else {
+            context.builder.createCondBr(
+                condition.value, then_block, merge_block
+            );
+        }
+
+        context.builder.setInsertPoint(then_block);
+        IRResult then_result;
+        for (const auto& statement : expr.then_block->statements) {
+            then_result = generateStatement(*statement, context);
+            if (!then_result.falls_through) break;
+        }
+
+        // 使用 IfThenValue 调整then 块的末尾表达式
+        if (then_result.falls_through && expr.then_block->tail) {
+            then_result = emitOperand(
+                *expr.then_block->tail,
+                expr.node_id,
+                semantic::AdjustmentRole::IfThenValue,
+                0,
+                context
+            );
+        }
+
+        // then 分支正常结束时，保存它的结果并跳往合并块
+        if (then_result.falls_through && has_merge) {
+            if (has_value) {
+                context.builder.createStore(then_result.value, result_slot);
+            }
+            context.builder.createBr(merge_block);
+        }
+
+        IRResult else_result;
+        if (info.has_else) {
+            context.builder.setInsertPoint(else_block);
+
+            if (expr.else_branch->category == ast::NodeKind::BlockExpr) {
+                // 直接生成 else 块，末尾表达式使用 IfElseValue
+                const ast::BlockExpr& block_expr = static_cast<const ast::BlockExpr&>(*expr.else_branch);
+
+                for (const auto& statement : block_expr.block->statements) {
+                    else_result = generateStatement(*statement, context);
+                    if (!else_result.falls_through) break;
+                }
+
+                if (else_result.falls_through && block_expr.block->tail) {
+                    else_result = emitOperand(
+                        *block_expr.block->tail,
+                        expr.node_id,
+                        semantic::AdjustmentRole::IfElseValue,
+                        0,
+                        context
+                    );
+                }
+            }
+            else {
+                
+                else_result = emitOperand(
+                    *expr.else_branch,
+                    expr.node_id,
+                    semantic::AdjustmentRole::IfElseValue,
+                    0,
+                    context
+                );
+            }
+
+            // else 分支正常结束时，保存它的结果并跳转
+            if (else_result.falls_through && has_merge) {
+                if (has_value) {
+                    context.builder.createStore(else_result.value, result_slot);
+                }
+                context.builder.createBr(merge_block);
+            }
+        }
+
+        // 两个分支都发散时，if 表达式终止
+        if (!has_merge) {
+            IRResult result;
+            result.falls_through = false;
+            return result;
+        }
+
+        context.builder.setInsertPoint(merge_block);
+
+        IRResult result;
+        if (has_value) {
+            result.has_value = true;
+            result.value = context.builder.createLoad(result_type, result_slot);
+        }
+        return result;
+    }
+
+
+    
+    IRResult IRGenerator::generateWhile(
+        const ast::WhileExpr& expr,
+        FunctionContext& context
+    ) {// while 每次先判断条件，continue 回到条件判断，break 则跳到出口
+
+        BlockId cond_block = context.builder.createBlock("while.cond");
+        context.builder.createBr(cond_block);
+        context.builder.setInsertPoint(cond_block);
+
+        // 条件本身可能发散，此时不会执行循环体
+        IRResult condition = generateExpr(*expr.condition, context);
+        if (!condition.falls_through) return condition;
+
+        // true执行循环，false离开
+        BlockId body_block = context.builder.createBlock("while.body");
+        BlockId exit_block = context.builder.createBlock("while.end");
+        context.builder.createCondBr(condition.value, body_block, exit_block);
+
+        // 保存当前循环的跳转位置
+        LoopFrame frame;
+        frame.break_target = exit_block;
+        frame.continue_target = cond_block;
+        context.loops.push_back(frame);
+
+        context.builder.setInsertPoint(body_block);
+        IRResult body = generateBlock(*expr.body, context);
+        if (body.falls_through) {
+            context.builder.createBr(cond_block);
+        }
+        context.loops.pop_back();
+
+        context.builder.setInsertPoint(exit_block);
+        return IRResult();
+    }
+
+
+    // loop 没有条件，每次执行循环体
+    IRResult IRGenerator::generateLoop(
+        const ast::LoopExpr& expr,
+        FunctionContext& context
+    ) {
+        const semantic::LoopInfo& info = info_.control_flow.getLoopByNode(expr.node_id);
+
+        // 非Unit结果需要写入同一个公共内存槽。
+        IRType type = lowerType(info.result_type);
+        LoopFrame frame;
+        if (type.kind != IRTypeKind::Void) {
+            frame.has_result_slot = true;
+            frame.result_slot.type = type;
+            frame.result_slot.address = context.builder.createAlloca(type);
+        }
+
+        // continue回到入口break跳到出口。
+        BlockId body_block = context.builder.createBlock("loop.body");
+        BlockId exit_block = context.builder.createBlock("loop.end");
+        frame.continue_target = body_block;
+        frame.break_target = exit_block;
+        context.builder.createBr(body_block);
+
+        // 把当前循环放入栈，生成循环体。
+        context.loops.push_back(frame);
+        context.builder.setInsertPoint(body_block);
+        IRResult body = generateBlock(*expr.body, context);
+        if (body.falls_through) {
+            context.builder.createBr(body_block);
+        }
+        context.loops.pop_back();
+
+        context.builder.setInsertPoint(exit_block);
+        IRResult result;
+        if (!info.can_complete_normally) {
+            context.builder.createUnreachable();
+            result.falls_through = false;
+            return result;
+        }
+
+        // 非Unit从公共槽读取
+        if (frame.has_result_slot) {
+            result.has_value = true;
+            result.value = context.builder.createLoad(type, frame.result_slot.address);
+        }
+        return result;
+    }
+
+
+    IRResult IRGenerator::generateBreak(
+        const ast::BreakExpr& expr,
+        FunctionContext& context
+    ) {
+        const semantic::BreakInfo& info = info_.control_flow.getBreak(expr.node_id);
+
+        LoopFrame frame = context.loops.back();
+
+        if (info.has_value) {
+            IRResult value = emitOperand(
+                *expr.value, expr.node_id,
+                semantic::AdjustmentRole::BreakValue, 0, context
+            );
+            if (!value.falls_through) return value;
+
+            if (frame.has_result_slot) {
+                context.builder.createStore(value.value, frame.result_slot.address);
+            }
+        }
+
+        // break 后块的执行路径终结
+        context.builder.createBr(frame.break_target);
+        IRResult result;
+        result.falls_through = false;
+        return result;
+    }
+
+
+    IRResult IRGenerator::generateContinue(
+        const ast::ContinueExpr&,
+        FunctionContext& context
+    ) {// continue 不退出循环，只跳到下一轮开始的位置
+    
+        BlockId target = context.loops.back().continue_target;
+        context.builder.createBr(target);
+
+        IRResult result;
+        result.falls_through = false;
+        return result;
+    }
+
 }
