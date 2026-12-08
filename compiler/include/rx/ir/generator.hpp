@@ -1,7 +1,7 @@
 #pragma once
 
 #include <unordered_map>
-
+#include <vector>
 #include "rx/ast/program.hpp"
 #include "rx/ast/expression.hpp"
 #include "rx/ast/statement.hpp"
@@ -33,6 +33,7 @@ namespace rx::ir {
 
 
         // 第一遍收集函数签名、类型、常量等
+        void collectFunction(const ast::FunctionItem& function);
         void collectDeclarations(const ast::Program& program);
 
         // 第二遍生成函数体
@@ -156,6 +157,11 @@ namespace rx::ir {
             FunctionContext& context
         );
 
+        IRResult generateBuiltin(//内联函数
+            const semantic::CallResolution& call,
+            const std::vector<IRValue>& arguments,
+            FunctionContext& context
+        );
 
         //辅助函数
         // 将 SemanticInfo 中保存的隐式调整交给 Builder 执行
@@ -179,6 +185,7 @@ namespace rx::ir {
             semantic::AdjustmentRole role,
             FunctionContext& context
         );
+
 
         IRValue integerConstant(std::int64_t number);
 

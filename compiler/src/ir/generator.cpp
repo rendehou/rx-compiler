@@ -1,4 +1,5 @@
 #include "rx/ir/generator.hpp"
+#include "rx/ir/runtime.hpp"
 #include <stdexcept>
 
 namespace rx::ir{
@@ -22,13 +23,32 @@ namespace rx::ir{
         const ast::Program& program
     ) {
         for (const auto& item : program.items) {
+
             auto function = std::dynamic_pointer_cast<ast::FunctionItem>(item);
-            if (!function) {
+
+            if (function) {
+                generateFunction(
+                    *function,
+                    functions_.at(function->node_id)
+                );
                 continue;
             }
-            FunctionId id = functions_.at(function->node_id);
 
-            generateFunction(*function, id);
+            auto implementation = std::dynamic_pointer_cast<ast::ImplItem>(item);
+            if (!implementation) continue;
+
+            for (const auto& associated_item : implementation->items) {
+                auto method = std::get_if<std::shared_ptr<ast::FunctionItem>>(
+                    &associated_item->value
+                );
+
+                if (!method || !*method) continue;
+
+                generateFunction(
+                    **method,
+                    functions_.at((*method)->node_id)
+                );
+            }
         }
     }
 
@@ -236,6 +256,56 @@ namespace rx::ir{
                     static_cast<const ast::ReturnExpr&>(expr), context
                 );
 
+                case ast::NodeKind::IfExpr:
+                return generateIf(
+                    static_cast<const ast::IfExpr&>(expr), context
+                );
+
+            case ast::NodeKind::WhileExpr:
+                return generateWhile(
+                    static_cast<const ast::WhileExpr&>(expr), context
+                );
+
+            case ast::NodeKind::LoopExpr:
+                return generateLoop(
+                    static_cast<const ast::LoopExpr&>(expr), context
+                );
+
+            case ast::NodeKind::BreakExpr:
+                return generateBreak(
+                    static_cast<const ast::BreakExpr&>(expr), context
+                );
+
+            case ast::NodeKind::ContinueExpr:
+                return generateContinue(
+                    static_cast<const ast::ContinueExpr&>(expr), context
+                );
+
+            case ast::NodeKind::CallExpr:
+                return generateCall(
+                    static_cast<const ast::CallExpr&>(expr), context
+                );
+
+            case ast::NodeKind::MethodCallExpr:
+                return generateMethodCall(
+                    static_cast<const ast::MethodCallExpr&>(expr), context
+                );
+
+            case ast::NodeKind::ArrayListExpr:
+                return generateArrayList(
+                    static_cast<const ast::ArrayListExpr&>(expr), context
+                );
+
+            case ast::NodeKind::ArrayRepeatExpr:
+                return generateArrayRepeat(
+                    static_cast<const ast::ArrayRepeatExpr&>(expr), context
+                );
+
+            case ast::NodeKind::StructInitExpr:
+                return generateStructInit(
+                    static_cast<const ast::StructInitExpr&>(expr), context
+                );
+
             default:
                 throw std::runtime_error("generateExpr");
         }
@@ -440,14 +510,38 @@ namespace rx::ir{
             auto structure = std::dynamic_pointer_cast<ast::StructItem>(item);
             if (!structure) continue;
 
-            const semantic::StructInfo& info =
-                info_.symbols.getStructByNode(structure->node_id);
+            const semantic::StructInfo& info = info_.symbols.getStructByNode(structure->node_id);
+
             IRTypeDef type_def;
             type_def.name = info.name;
             for (const auto& field : info.fields) {
                 type_def.fields.push_back(lowerType(field.type));
             }
             module_.type_defs.push_back(type_def);
+        }
+
+        // 收集普通函数和 impl 中的方法
+        for (const auto& item : program.items) {
+
+            auto function = std::dynamic_pointer_cast<ast::FunctionItem>(item);
+
+            if (function) {
+                collectFunction(*function);
+                continue;
+            }
+
+            auto implementation = std::dynamic_pointer_cast<ast::ImplItem>(item);
+            if (!implementation) continue;
+
+            for (const auto& associated_item : implementation->items) {
+                auto method = std::get_if<std::shared_ptr<ast::FunctionItem>>(
+                    &associated_item->value
+                );
+
+                if (method && *method) {
+                    collectFunction(**method);
+                }
+            }
         }
 
         // 收集普通函数签名
@@ -477,6 +571,37 @@ namespace rx::ir{
         }
     }
 
+    void IRGenerator::collectFunction(
+        const ast::FunctionItem& function
+    ) {
+        const semantic::FunctionInfo& info =
+            info_.symbols.getFunctionByNode(function.node_id);
+
+        IRFunction ir_function;
+
+        // 普通函数保留原名，impl使用内部名称
+        if (info.owner_struct_id == semantic::InvalidStructId) {
+            ir_function.name = info.name;
+        }
+        else {
+            ir_function.name = "$rx$method$" + std::to_string(info.id);
+        }
+
+        ir_function.return_type = lowerType(info.return_type);
+
+        for (std::size_t i = 0; i < info.parameter_types.size(); ++i) {
+            IRValue parameter;
+            parameter.kind = IRValueKind::Parameter;
+            parameter.type = lowerType(info.parameter_types[i]);
+            parameter.id = i;
+
+            ir_function.parameters.push_back(parameter);
+        }
+
+        FunctionId id = module_.functions.size();
+        functions_[function.node_id] = id;
+        module_.functions.push_back(ir_function);
+    }
 
     IRResult IRGenerator::generateInteger(
         const ast::IntegerExpr& expr,
@@ -1597,6 +1722,7 @@ namespace rx::ir{
             context.builder.setInsertPoint(else_block);
 
             if (expr.else_branch->category == ast::NodeKind::BlockExpr) {
+
                 // 直接生成 else 块，末尾表达式使用 IfElseValue
                 const ast::BlockExpr& block_expr = static_cast<const ast::BlockExpr&>(*expr.else_branch);
 
@@ -1779,4 +1905,305 @@ namespace rx::ir{
         return result;
     }
 
+
+    IRResult IRGenerator::generateCall(
+        const ast::CallExpr& expr,
+        FunctionContext& context
+    ) {
+        // 读取 Semantic 已经确定的调用目标
+        const semantic::CallResolution& call =
+            info_.calls.get(expr.node_id);
+
+        // 通过 FunctionSymbolId 找到函数声明节点
+        const semantic::FunctionInfo& function_info =
+            info_.symbols.getFunction(call.function_id);
+
+        FunctionId function_id = functions_.at(function_info.declaration_node);
+
+        const IRFunction& function = module_.functions.at(function_id);
+
+        // 按照函数签名准备实参
+        std::vector<IRValue> arguments(function.parameters.size());
+
+        for (std::size_t i = 0; i < call.arguments.size(); ++i) {
+
+            IRResult argument = emitOperand(
+                *expr.arguments[i],
+                expr.node_id,
+                semantic::AdjustmentRole::CallArgument,
+                i,
+                context
+            );
+
+            if (!argument.falls_through) return argument;
+
+            // 使用 Semantic 保存的形参位置
+            arguments[call.arguments[i].parameter_index] = argument.value;
+        }
+
+        // 创建函数地址
+        IRValue callee;
+        callee.kind = IRValueKind::Global;
+        callee.type.kind = IRTypeKind::Pointer;
+        callee.name = function.name;
+
+        // 生成 LLVM Call
+        IRValue value = context.builder.createCall(
+            callee,
+            function.return_type,
+            arguments
+        );
+
+        IRResult result;
+
+        // Never 函数调用后不可能继续执行
+        if (call.return_type.isNever()) {
+            context.builder.createUnreachable();
+            result.falls_through = false;
+            return result;
+        }
+
+        // Unit 函数没有返回值
+        if (function.return_type.kind != IRTypeKind::Void) {
+            result.has_value = true;
+            result.value = value;
+        }
+
+        return result;
+    }
+
+    IRResult IRGenerator::generateMethodCall(
+        const ast::MethodCallExpr& expr,
+        FunctionContext& context
+    ) {
+        const semantic::CallResolution& call =
+            info_.calls.get(expr.node_id);
+
+        const semantic::FunctionInfo& function_info =
+            info_.symbols.getFunction(call.function_id);
+
+        FunctionId function_id =
+            functions_.at(function_info.declaration_node);
+
+        const IRFunction& function = module_.functions.at(function_id);
+
+        std::vector<IRValue> arguments(function.parameters.size());
+
+        // 1. 生成 receiver
+        IRResult receiver = emitOperand(
+            *expr.receiver,
+            expr.node_id,
+            semantic::AdjustmentRole::MethodReceiver,
+            0,
+            context
+        );
+
+        if (!receiver.falls_through) return receiver;
+
+        // receiver 是方法的第一个参数
+        arguments[call.receiver_argument_index] = receiver.value;
+
+        // 2. 生成普通实参
+        for (std::size_t i = 0; i < call.arguments.size(); ++i) {
+
+            IRResult argument = emitOperand(
+                *expr.arguments[i],
+                expr.node_id,
+                semantic::AdjustmentRole::CallArgument,
+                i,
+                context
+            );
+
+            if (!argument.falls_through) return argument;
+
+            arguments[call.arguments[i].parameter_index] = argument.value;
+        }
+
+        // 3. 创建函数地址
+        IRValue callee;
+        callee.kind = IRValueKind::Global;
+        callee.type.kind = IRTypeKind::Pointer;
+        callee.name = function.name;
+
+        // 4. 生成调用
+        IRValue value = context.builder.createCall(
+            callee,
+            function.return_type,
+            arguments
+        );
+
+        IRResult result;
+
+        if (call.return_type.isNever()) {
+            context.builder.createUnreachable();
+            result.falls_through = false;
+            return result;
+        }
+
+        if (function.return_type.kind != IRTypeKind::Void) {
+            result.has_value = true;
+            result.value = value;
+        }
+
+        return result;
+    }
+
+    IRResult IRGenerator::generateBuiltin(
+        const semantic::CallResolution& call,
+        const std::vector<IRValue>& arguments,
+        FunctionContext& context
+    ) {
+        IRResult result;
+        IRType i32 = integerType(32);
+        IRType ptr = pointerType();
+
+        switch (call.builtin) {
+            case semantic::BuiltinKind::GetI32:
+                result.value = context.builder.createCall(
+                    runtimeFunction("__rx_get_i32"), i32, {}
+                );
+                result.has_value = true;
+                return result;
+
+            case semantic::BuiltinKind::PrintI32:
+                context.builder.createCall(
+                    runtimeFunction("__rx_print_i32"), voidType(), {arguments[0]}
+                );
+                return result;
+
+            case semantic::BuiltinKind::PrintlnI32:
+                context.builder.createCall(
+                    runtimeFunction("__rx_println_i32"), voidType(), {arguments[0]}
+                );
+                return result;
+
+            case semantic::BuiltinKind::BoxNew: {
+                const semantic::Type& element_type = *call.return_type.inner;
+                std::size_t size = sizeOf(element_type);
+                if (size == 0) size = 1;
+
+                IRValue address = context.builder.createCall(
+                    runtimeFunction("__rx_alloc"),
+                    ptr,
+                    {integerConstant(static_cast<std::int64_t>(size))}
+                );
+                if (!element_type.isUnit()) {
+                    context.builder.createStore(arguments[0], address);
+                }
+                result.value = address;
+                result.has_value = true;
+                return result;
+            }
+
+            case semantic::BuiltinKind::VecNew:
+                result.value = context.builder.createCall(
+                    runtimeFunction("__rx_vec_new"),
+                    ptr,
+                    {integerConstant(static_cast<std::int64_t>(sizeOf(*call.return_type.inner)))}
+                );
+                result.has_value = true;
+                return result;
+
+            case semantic::BuiltinKind::VecLen:
+            case semantic::BuiltinKind::VecIsEmpty: {
+                IRValue receiver = arguments[call.receiver_argument_index];
+                IRValue vec = context.builder.createLoad(
+                    lowerType(*call.receiver_type.inner),
+                    receiver
+                );
+                IRValue length = context.builder.createCall(
+                    runtimeFunction("__rx_vec_len"), i32, {vec}
+                );
+
+                if (call.builtin == semantic::BuiltinKind::VecLen) {
+                    result.value = length;
+                } else {
+                    result.value = context.builder.createICmp(
+                        IRPredicate::EQ, length, integerConstant(0)
+                    );
+                }
+
+                result.has_value = true;
+                return result;
+            }
+
+            case semantic::BuiltinKind::VecPush: {
+                IRValue receiver = arguments[call.receiver_argument_index];
+                IRValue vec = context.builder.createLoad(
+                    lowerType(*call.receiver_type.inner),
+                    receiver
+                );
+
+                IRType element_type = lowerType(*call.receiver_type.inner->inner);
+                if (element_type.kind == IRTypeKind::Void) element_type = integerType(8);
+
+                IRValue element_address = context.builder.createAlloca(element_type);
+                if (call.receiver_type.inner->inner->isUnit()) {
+                    IRValue zero;
+                    zero.kind = IRValueKind::IntegerConstant;
+                    zero.type = element_type;
+                    zero.integer = 0;
+                    context.builder.createStore(zero, element_address);
+                } else {
+                    context.builder.createStore(arguments[1], element_address);
+                }
+
+                context.builder.createCall(
+                    runtimeFunction("__rx_vec_push"),
+                    voidType(),
+                    {vec, element_address}
+                );
+                return result;
+            }
+
+            case semantic::BuiltinKind::VecRemove: {
+                IRValue receiver = arguments[call.receiver_argument_index];
+                IRValue vec = context.builder.createLoad(
+                    lowerType(*call.receiver_type.inner),
+                    receiver
+                );
+
+                IRType element_type = lowerType(*call.receiver_type.inner->inner);
+                if (element_type.kind == IRTypeKind::Void) element_type = integerType(8);
+
+                IRValue element_address = context.builder.createAlloca(element_type);
+                context.builder.createCall(
+                    runtimeFunction("__rx_vec_remove"),
+                    voidType(),
+                    {vec, arguments[1], element_address}
+                );
+
+                if (!call.return_type.isUnit()) {
+                    result.value = context.builder.createLoad(
+                        element_type, element_address
+                    );
+                    result.has_value = true;
+                }
+                return result;
+            }
+
+            case semantic::BuiltinKind::ArrayLen: {
+                const semantic::Type& array_type = *call.receiver_type.inner;
+                result.value = integerConstant(
+                    static_cast<std::int64_t>(array_type.array_length)
+                );
+                result.has_value = true;
+                return result;
+            }
+
+            case semantic::BuiltinKind::Clone: {
+                if (call.return_type.isUnit()) return result;
+
+                IRValue receiver = arguments[call.receiver_argument_index];
+                IRValue value = context.builder.createLoad(
+                    lowerType(call.return_type),
+                    receiver
+                );
+                return emitClone(value, call.return_type, context);
+            }
+
+            default:
+                throw std::runtime_error("generateBuiltin");
+        }
+    }
 }
