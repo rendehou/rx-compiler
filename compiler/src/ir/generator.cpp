@@ -1657,7 +1657,7 @@ namespace rx::ir{
     IRResult IRGenerator::generateWhile(
         const ast::WhileExpr& expr,
         FunctionContext& context
-    ) {// while 每次先判断条件，continue 回到条件判断，break 则跳到出口
+    ) {// while 每次先判断条件，若为continue 回到条件判断，break 则跳到出口
 
         BlockId cond_block = context.builder.createBlock("while.cond");
         context.builder.createBr(cond_block);
@@ -1706,7 +1706,6 @@ namespace rx::ir{
             frame.result_slot.address = context.builder.createAlloca(type);
         }
 
-        // continue回到入口break跳到出口。
         BlockId body_block = context.builder.createBlock("loop.body");
         BlockId exit_block = context.builder.createBlock("loop.end");
         frame.continue_target = body_block;
@@ -1770,7 +1769,7 @@ namespace rx::ir{
     IRResult IRGenerator::generateContinue(
         const ast::ContinueExpr&,
         FunctionContext& context
-    ) {// continue 不退出循环，只跳到下一轮开始的位置
+    ) {// continue跳到下一轮开始的位置
     
         BlockId target = context.loops.back().continue_target;
         context.builder.createBr(target);
