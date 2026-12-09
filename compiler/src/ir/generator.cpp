@@ -1241,45 +1241,40 @@ namespace rx::ir{
         const ast::AssignmentExpr& expr,
         FunctionContext& context
     ) {
-        // 获取赋值目标的地址
-        PlaceResult place = emitPlace(
-            *expr.place,
-            context
-        );
+        // 普通赋值先求右值，再求左侧存储位置，保持 Rx 规定的副作用顺序。
+        if (expr.op == ast::AssignmentOperator::Assign) {
+            IRResult right = emitOperand(
+                *expr.value, expr.node_id,
+                semantic::AdjustmentRole::AssignmentValue, 0, context
+            );
+            if (!right.falls_through) return right;
 
+            PlaceResult place = emitPlace(*expr.place, context);
+            if (!place.falls_through) {
+                IRResult result;
+                result.falls_through = false;
+                return result;
+            }
+
+            emitWrite(place.place, right.value, context);
+            return IRResult();
+        }
+
+        // 复合赋值保留原有求值顺序：先定位左值、读取旧值，再计算右值。
+        PlaceResult place = emitPlace(*expr.place, context);
         if (!place.falls_through) {
             IRResult result;
             result.falls_through = false;
             return result;
         }
 
-        // 对于复合赋值，先读取旧值
-        IRResult old_value;
+        IRResult old_value = emitRead(place.place, context);
 
-        if (expr.op != ast::AssignmentOperator::Assign) {
-            old_value = emitRead(place.place, context);
-        }
-
-        // 生成右侧表达式
         IRResult right = emitOperand(
             *expr.value, expr.node_id,
             semantic::AdjustmentRole::AssignmentValue, 0, context
         );
-
-        if (!right.falls_through) {
-            return right;
-        }
-
-        // 普通赋值
-        if (expr.op == ast::AssignmentOperator::Assign) {
-            emitWrite(
-                place.place,
-                right.value,
-                context
-            );
-
-            return IRResult();
-        }
+        if (!right.falls_through) return right;
 
         const semantic::AssignmentInfo& info = info_.operations.getAssignment(expr.node_id);
 
@@ -1433,9 +1428,25 @@ namespace rx::ir{
             return result;
         }
 
-        // Vec索引留给后续Runtime实现
+        // Vec<T> 的变量槽中保存 Header 指针。
+        // Header = { ptr data, i32 len, i32 cap }。
+        // 先取 data，再按元素类型和下标计算元素地址。
         if (index_info.kind == semantic::IndexBaseKind::Vec) {
-            throw std::runtime_error("emitPlace");
+            IRType ptr = IRHelper::pointerType();
+            IRType header = IRHelper::vecHeaderType();
+
+            IRValue vec = context.builder.createLoad(ptr, base.place.address);
+            IRValue data_slot = context.builder.createGEP(
+                header, vec, {integerConstant(0), integerConstant(0)}
+            );
+            IRValue data = context.builder.createLoad(ptr, data_slot);
+
+            result.place.address = context.builder.createGEP(
+                lowerType(index_info.element_type), data, {index.value}
+            );
+            result.place.type = lowerType(index_info.element_type);
+            result.has_place = true;
+            return result;
         }
 
         result.place.address = context.builder.createGEP(
