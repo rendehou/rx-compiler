@@ -1,6 +1,6 @@
 # The Online Judge invokes these commands through "make test".
-# BUILD always builds the C++ compiler. Runtime assembly is optional because
-# semantic-only OJ environments may not provide clang-22.
+# BUILD builds the C++ compiler and supplies the RV32 runtime assembly.
+# In OJ environments without clang-22 in BUILD, use the checked-in assembly.
 # Rust reference support remains for CODEGEN until the native backend is ready.
 
 BUILD = cmake -S . -B target/cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF && \
@@ -16,7 +16,7 @@ BUILD = cmake -S . -B target/cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OF
           clang-22 --target=riscv32-unknown-none-elf -march=rv32im -mabi=ilp32 \
               -O2 -fno-builtin -S compiler/src/ir/runtime.c -o {runtime} || exit 1; \
       else \
-          echo "warning: clang-22 unavailable during BUILD; runtime assembly is empty" >&2; \
+          cp compiler/src/ir/runtime_rv32.s {runtime}; \
       fi; \
     )
 
