@@ -1,5 +1,5 @@
-#include "ir/builder.hpp"
-#include "ir/generator.hpp"
+#include "rx/ir/builder.hpp"
+#include "rx/ir/generator.hpp"
 #include <stdexcept>
 
 namespace rx::ir{

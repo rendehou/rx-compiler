@@ -495,6 +495,98 @@ namespace rx::ir{
     }
 
 
+    std::size_t IRGenerator::alignOf(const semantic::Type& type) {
+        switch (type.kind) {
+            case semantic::TypeKind::I32:
+            case semantic::TypeKind::U32:
+            case semantic::TypeKind::ISize:
+            case semantic::TypeKind::USize:
+            case semantic::TypeKind::Reference:
+            case semantic::TypeKind::Box:
+            case semantic::TypeKind::Vec:
+                return 4;
+
+            case semantic::TypeKind::Bool:
+            case semantic::TypeKind::Unit:
+            case semantic::TypeKind::Never:
+                return 1;
+
+            case semantic::TypeKind::Array:
+                return alignOf(*type.inner);
+
+            case semantic::TypeKind::Struct: {
+                const semantic::StructInfo& info =
+                    info_.symbols.getStruct(
+                        info_.symbols.getStructIdByName(type.struct_name)
+                    );
+
+                std::size_t alignment = 1;
+
+                // 结构体对齐看最大字段
+                for (const auto& field : info.fields) {
+                    std::size_t field_align = alignOf(field.type);
+
+                    if (field_align > alignment) {
+                        alignment = field_align;
+                    }
+                }
+
+                return alignment;
+            }
+
+            default:
+                throw std::runtime_error("alignOf: invalid type");
+        }
+    }
+
+
+    std::size_t IRGenerator::sizeOf(const semantic::Type& type) {
+        switch (type.kind) {
+            case semantic::TypeKind::I32:
+            case semantic::TypeKind::U32:
+            case semantic::TypeKind::ISize:
+            case semantic::TypeKind::USize:
+            case semantic::TypeKind::Reference:
+            case semantic::TypeKind::Box:
+            case semantic::TypeKind::Vec:
+                return 4;
+
+            case semantic::TypeKind::Bool:
+                return 1;
+
+            case semantic::TypeKind::Unit:
+            case semantic::TypeKind::Never:
+                return 0;
+
+            case semantic::TypeKind::Array:
+                return sizeOf(*type.inner) * type.array_length;
+
+            case semantic::TypeKind::Struct: {
+                const semantic::StructInfo& info =
+                    info_.symbols.getStruct(
+                        info_.symbols.getStructIdByName(type.struct_name)
+                    );
+
+                std::size_t offset = 0;
+
+                // 每个字段都必须从符合自身对齐的地址开始
+                for (const auto& field : info.fields) {
+                    std::size_t field_align = alignOf(field.type);
+
+                    offset = IRHelper::alignTo(offset, field_align);
+
+                    offset += sizeOf(field.type);
+                }
+
+                // 总体还需与最大字段长对齐
+                return IRHelper::alignTo(offset, alignOf(type));
+            }
+
+            default:
+                throw std::runtime_error("sizeOf: invalid type");
+        }
+    }
+
     
     void IRGenerator::collectDeclarations(
         const ast::Program& program
@@ -808,7 +900,7 @@ namespace rx::ir{
         const ast::UnaryExpr& expr,
         FunctionContext& context
     ) {
-        // 显式借用和解引用只需要确定地址，不需要重新做类型检查
+        // 显式借用和解引用只需要确定地址
         if (expr.op == ast::UnaryOperator::BorrowShared ||
             expr.op == ast::UnaryOperator::BorrowMutable) {
             if (info_.expressions.get(expr.operand->node_id).value_kind == semantic::ExprValueKind::Place) {

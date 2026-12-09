@@ -6,7 +6,6 @@ namespace rx::ir {
 
     namespace {
 
-        // 统一输出 LLVM 符号，避免名字中包含特殊字符导致语法错误
         void printSymbol(std::ostream& out, char prefix, const std::string& name) {
             if (name.empty()) {
                 throw std::runtime_error("Empty LLVM symbol name");
@@ -77,7 +76,6 @@ namespace rx::ir {
             }
         }
 
-        // extractvalue / insertvalue 约定：末尾的 operands 是常量字段索引
         void printAggregateIndices(std::ostream& out,
                                    const std::vector<IRValue>& operands,
                                    std::size_t start) {
@@ -137,7 +135,6 @@ namespace rx::ir {
         switch (value.kind) {
             case IRValueKind::Temporary:
             case IRValueKind::Parameter:
-                // 使用带字母的名字，避免 LLVM 纯数字临时值的编号约束
                 out << "%v" << value.id;
                 break;
             case IRValueKind::IntegerConstant:
@@ -388,7 +385,7 @@ namespace rx::ir {
     void IRPrinter::print(std::ostream& out) const {
         // 与当前项目固定的 RV32IM/ILP32 目标保持一致
         out << "target datalayout = \"e-m:e-p:32:32-i64:64-n32-S128\"\n";
-        out << "target triple = \"riscv32-unknown-unknown-elf\"\n\n";
+        out << "target triple = \"riscv32-unknown-elf\"\n\n";
 
         for (const IRTypeDef& def : module_.type_defs) {
             printTypeDef(out, def);
