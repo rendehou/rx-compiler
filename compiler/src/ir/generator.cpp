@@ -2009,6 +2009,22 @@ namespace rx::ir{
     ) {
         const semantic::CallResolution& call = info_.calls.get(expr.node_id);
 
+        // 内置函数没有用户函数编号，先生成实参并走内置分派。
+        if (call.kind == semantic::CallKind::Builtin) {
+            std::vector<IRValue> arguments(call.arguments.size());
+
+            for (std::size_t i = 0; i < call.arguments.size(); ++i) {
+                IRResult argument = emitOperand(
+                    *expr.arguments[i], expr.node_id,
+                    semantic::AdjustmentRole::CallArgument, i, context
+                );
+                if (!argument.falls_through) return argument;
+                arguments[call.arguments[i].parameter_index] = argument.value;
+            }
+
+            return generateBuiltin(call, arguments, context);
+        }
+
         // 通过 FunctionSymbolId 找到函数声明
         const semantic::FunctionInfo& function_info = info_.symbols.getFunction(call.function_id);
 
@@ -2069,6 +2085,29 @@ namespace rx::ir{
     ) {
         const semantic::CallResolution& call =
             info_.calls.get(expr.node_id);
+
+        // 方法形式的内置调用：receiver 在参数0，普通参数依次排列。
+        if (call.kind == semantic::CallKind::Builtin) {
+            std::vector<IRValue> arguments(call.arguments.size() + 1);
+
+            IRResult receiver = emitOperand(
+                *expr.receiver, expr.node_id,
+                semantic::AdjustmentRole::MethodReceiver, 0, context
+            );
+            if (!receiver.falls_through) return receiver;
+            arguments[call.receiver_argument_index] = receiver.value;
+
+            for (std::size_t i = 0; i < call.arguments.size(); ++i) {
+                IRResult argument = emitOperand(
+                    *expr.arguments[i], expr.node_id,
+                    semantic::AdjustmentRole::CallArgument, i, context
+                );
+                if (!argument.falls_through) return argument;
+                arguments[call.arguments[i].parameter_index] = argument.value;
+            }
+
+            return generateBuiltin(call, arguments, context);
+        }
 
         const semantic::FunctionInfo& function_info =
             info_.symbols.getFunction(call.function_id);

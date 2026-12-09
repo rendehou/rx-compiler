@@ -3781,6 +3781,7 @@ namespace rx::semantic {
         call.target_name = expr->method->name;
         call.return_type = result.type;
         call.has_receiver = true;
+        call.receiver_argument_index = 0;
         call.receiver_node = expr->receiver->node_id;
 
         const AdjustmentPlan* receiver_plan = info_.adjustments.findPlan(
