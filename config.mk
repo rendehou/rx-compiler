@@ -14,10 +14,9 @@ BUILD = cmake -S . -B target/cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OF
     ( : > {runtime}; \
       if command -v clang-22 >/dev/null 2>&1; then \
           clang-22 --target=riscv32-unknown-none-elf -march=rv32im -mabi=ilp32 \
-              -O2 -fno-builtin -S compiler/src/ir/runtime.c -o {runtime} || \
-          { echo "warning: runtime compilation failed; skipping runtime assembly" >&2; : > {runtime}; }; \
+              -O2 -fno-builtin -S compiler/src/ir/runtime.c -o {runtime} || exit 1; \
       else \
-          echo "warning: clang-22 unavailable; skipping runtime assembly" >&2; \
+          echo "warning: clang-22 unavailable during BUILD; runtime assembly is empty" >&2; \
       fi; \
     )
 
