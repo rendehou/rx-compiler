@@ -10,8 +10,10 @@ namespace rx::semantic {
     static std::size_t getTypeBitWidth(const Type& type) {
         if (type.isBool()) return 1;
         if (type.kind == TypeKind::I32 || type.kind == TypeKind::U32) return 32;
+        // Rx 的目标平台是 RV32IM，isize / usize 固定为 32 位，
+        // 不能使用运行编译器的宿主机 size_t 位宽。
         if (type.kind == TypeKind::ISize || type.kind == TypeKind::USize) {
-            return sizeof(std::size_t) * 8;
+            return 32;
         }
         return 0;
     }
