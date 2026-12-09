@@ -1,6 +1,7 @@
 #pragma once
 
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include "rx/ast/program.hpp"
 #include "rx/ast/expression.hpp"
@@ -207,6 +208,11 @@ namespace rx::ir {
             const IRValue& value,
             FunctionContext& context
         );
+
+        // 每个 Box / Vec 类型仅生成一个 Clone helper，递归类型不会无限展开。
+        std::vector<std::pair<semantic::Type, FunctionId>> clone_helpers_;
+
+        FunctionId ensureCloneHelper(const semantic::Type& type);
 
         // 显式 Clone
         IRResult emitClone(
