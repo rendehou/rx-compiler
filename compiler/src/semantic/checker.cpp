@@ -3704,7 +3704,12 @@ namespace rx::semantic {
                     call.return_type = owner_type;
                 }
                 else if (owner_type.isVec()) {
-                    if (name == "new") {
+                    // Vec::<T>::clone(&v) 也是关联形式的内置 Clone。
+                    if (name == "clone") {
+                        call.builtin = BuiltinKind::Clone;
+                        call.return_type = owner_type;
+                    }
+                    else if (name == "new") {
                         call.builtin = BuiltinKind::VecNew;
                         call.return_type = owner_type;
                     }
