@@ -592,6 +592,7 @@ namespace rx::ir{
         const ast::Program& program
     ) {
         functions_.clear();
+        clone_helpers_.clear();
         module_.type_defs.clear();
         module_.functions.clear();
         module_.globals.clear();
@@ -1643,12 +1644,150 @@ namespace rx::ir{
             return result;
         }
 
-        // (Box和Vec需要Runtime) TBD
+        // Box / Vec 生成类型专用 Clone 函数，保证堆内存独立。
+        // 对递归结构体，helper 先登记后生成函数体，因此不会无限递归。
+        if (type.isBox() || type.isVec()) {
+            FunctionId id = ensureCloneHelper(type);
+            std::string name = module_.functions.at(id).name;
+
+            result.value = context.builder.createCall(
+                IRHelper::runtimeFunction(name), ir_type, {value}
+            );
+            result.has_value = true;
+            return result;
+        }
+
         throw std::runtime_error("emitClone");
     }
 
 
 
+
+
+    FunctionId IRGenerator::ensureCloneHelper(const semantic::Type& type) {
+        // 先寻找已建立的 helper，递归的 Vec<Node> 会复用同一个函数。
+        for (const auto& entry : clone_helpers_) {
+            if (entry.first == type) return entry.second;
+        }
+
+        IRType ir_type = lowerType(type);
+        IRFunction function;
+        function.name = "$rx$clone$" + std::to_string(clone_helpers_.size());
+        function.return_type = ir_type;
+
+        IRValue parameter;
+        parameter.kind = IRValueKind::Parameter;
+        parameter.type = ir_type;
+        parameter.id = 0;
+        function.parameters.push_back(parameter);
+
+        FunctionId id = module_.functions.size();
+        module_.functions.push_back(function);
+        clone_helpers_.push_back({type, id});
+
+        FunctionContext context(module_, id, ir_type);
+        BlockId entry = context.builder.createBlock("clone.entry");
+        context.builder.setInsertPoint(entry);
+
+        IRType ptr = IRHelper::pointerType();
+        IRType i32 = IRHelper::integerType(32);
+
+        if (type.isBox()) {
+            const semantic::Type& element_type = *type.inner;
+            std::size_t size = sizeOf(element_type);
+            if (size == 0) size = 1;
+
+            IRValue target = context.builder.createCall(
+                IRHelper::runtimeFunction("__rx_alloc"), ptr,
+                {integerConstant(size), integerConstant(alignOf(element_type))}
+            );
+
+            if (!element_type.isUnit()) {
+                IRType element_ir = lowerType(element_type);
+                IRValue source = context.builder.createLoad(element_ir, parameter);
+                IRResult copied = emitClone(source, element_type, context);
+                context.builder.createStore(copied.value, target);
+            }
+
+            context.builder.createRet(target);
+            return id;
+        }
+
+        // Vec<T>：创建独立的 Header，逐个深拷贝元素并 push。
+        const semantic::Type& element_type = *type.inner;
+        IRType element_ir = lowerType(element_type);
+        IRType header = IRHelper::vecHeaderType();
+
+        IRValue target = context.builder.createCall(
+            IRHelper::runtimeFunction("__rx_vec_new"), ptr,
+            {integerConstant(sizeOf(element_type)),
+             integerConstant(alignOf(element_type))}
+        );
+
+        IRValue data_field = context.builder.createGEP(
+            header, parameter, {integerConstant(0), integerConstant(0)}
+        );
+        IRValue data = context.builder.createLoad(ptr, data_field);
+
+        IRValue length_field = context.builder.createGEP(
+            header, parameter, {integerConstant(0), integerConstant(1)}
+        );
+        IRValue length = context.builder.createLoad(i32, length_field);
+
+        IRValue index_slot = context.builder.createAlloca(i32);
+        context.builder.createStore(integerConstant(0), index_slot);
+
+        BlockId condition_block = context.builder.createBlock("clone.cond");
+        BlockId body_block = context.builder.createBlock("clone.body");
+        BlockId exit_block = context.builder.createBlock("clone.end");
+
+        context.builder.createBr(condition_block);
+        context.builder.setInsertPoint(condition_block);
+        IRValue index = context.builder.createLoad(i32, index_slot);
+        IRValue condition = context.builder.createICmp(
+            IRPredicate::ULT, index, length
+        );
+        context.builder.createCondBr(condition, body_block, exit_block);
+
+        context.builder.setInsertPoint(body_block);
+        IRValue element_slot;
+
+        if (element_type.isUnit()) {
+            // Unit 元素不携带数据，仍需按原长度进行 push。
+            element_slot = context.builder.createAlloca(
+                IRHelper::integerType(8)
+            );
+        }
+        else {
+            IRValue source_element = context.builder.createGEP(
+                element_ir, data, {index}
+            );
+            IRValue source = context.builder.createLoad(
+                element_ir, source_element
+            );
+            IRResult copied = emitClone(source, element_type, context);
+            element_slot = context.builder.createAlloca(element_ir);
+            context.builder.createStore(copied.value, element_slot);
+        }
+
+        context.builder.createCall(
+            IRHelper::runtimeFunction("__rx_vec_push"),
+            IRHelper::voidType(),
+            {target, element_slot,
+             integerConstant(sizeOf(element_type)),
+             integerConstant(alignOf(element_type))}
+        );
+
+        IRValue next_index = context.builder.createBinary(
+            IROpcode::Add, index, integerConstant(1)
+        );
+        context.builder.createStore(next_index, index_slot);
+        context.builder.createBr(condition_block);
+
+        context.builder.setInsertPoint(exit_block);
+        context.builder.createRet(target);
+        return id;
+    }
 
     // 生成数组列表，例如 [1, 2, 3]
     IRResult IRGenerator::generateArrayList(
