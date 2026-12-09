@@ -544,26 +544,39 @@ namespace rx::ir{
             }
         }
 
-        IRType i32 = integerType(32);
-        IRType ptr = pointerType();
+        IRType i32 = IRHelper::integerType(32);
+        IRType ptr = IRHelper::pointerType();
 
         // 外部 I/O
-        declareRuntimeFunction(module_, "get_i32", i32, {});
-        declareRuntimeFunction(module_, "print_i32", voidType(), {i32});
-        declareRuntimeFunction(module_, "println_i32", voidType(), {i32});
+        IRHelper::declareRuntimeFunction(module_, "get_i32", i32, {});
+        IRHelper::declareRuntimeFunction(module_, "print_i32", IRHelper::voidType(), {i32});
+        IRHelper::declareRuntimeFunction(module_, "println_i32", IRHelper::voidType(), {i32});
 
         // 内存分配
-        declareRuntimeFunction(
+        IRHelper::declareRuntimeFunction(
             module_, "__rx_alloc", ptr, {i32, i32}
         );
 
         // 内存搬移
-        declareRuntimeFunction(
+        IRHelper::declareRuntimeFunction(
             module_, "memcpy", ptr, {ptr, ptr, i32}
         );
 
-        declareRuntimeFunction(
+        IRHelper::declareRuntimeFunction(
             module_, "memmove", ptr, {ptr, ptr, i32}
+        );
+
+        // 通用 Vec Runtime
+        IRHelper::declareRuntimeFunction(
+            module_, "__rx_vec_new", ptr, {i32, i32}
+        );
+        IRHelper::declareRuntimeFunction(
+            module_, "__rx_vec_push", IRHelper::voidType(),
+            {ptr, ptr, i32, i32}
+        );
+        IRHelper::declareRuntimeFunction(
+            module_, "__rx_vec_remove", IRHelper::voidType(),
+            {ptr, i32, ptr, i32}
         );
     }
 
@@ -2042,30 +2055,30 @@ namespace rx::ir{
     ) {
         IRResult result;
 
-        IRType i32 = integerType(32);
-        IRType ptr = pointerType();
+        IRType i32 = IRHelper::integerType(32);
+        IRType ptr = IRHelper::pointerType();
 
         switch (call.builtin) {
 
             case semantic::BuiltinKind::GetI32:
                 result.value = context.builder.createCall(
-                    runtimeFunction("get_i32"), i32, {}
+                    IRHelper::runtimeFunction("get_i32"), i32, {}
                 );
                 result.has_value = true;
                 return result;
 
             case semantic::BuiltinKind::PrintI32:
                 context.builder.createCall(
-                    runtimeFunction("print_i32"),
-                    voidType(),
+                    IRHelper::runtimeFunction("print_i32"),
+                    IRHelper::voidType(),
                     {arguments[0]}
                 );
                 return result;
 
             case semantic::BuiltinKind::PrintlnI32:
                 context.builder.createCall(
-                    runtimeFunction("println_i32"),
-                    voidType(),
+                    IRHelper::runtimeFunction("println_i32"),
+                    IRHelper::voidType(),
                     {arguments[0]}
                 );
                 return result;
@@ -2078,7 +2091,7 @@ namespace rx::ir{
                 if (size == 0) size = 1;
 
                 IRValue address = context.builder.createCall(
-                    runtimeFunction("__rx_alloc"),
+                    IRHelper::runtimeFunction("__rx_alloc"),
                     ptr,
                     {
                         integerConstant(size),
@@ -2103,7 +2116,7 @@ namespace rx::ir{
                     *call.return_type.inner;
 
                 result.value = context.builder.createCall(
-                    runtimeFunction("__rx_vec_new"),
+                    IRHelper::runtimeFunction("__rx_vec_new"),
                     ptr,
                     {
                         integerConstant(sizeOf(element_type)),
@@ -2172,7 +2185,7 @@ namespace rx::ir{
                 // 将待插入元素暂存到内存
                 IRType ir_element = lowerType(element_type);
                 if (element_type.isUnit()) {
-                    ir_element = integerType(8);
+                    ir_element = IRHelper::integerType(8);
                 }
 
                 IRValue element_address =
@@ -2185,8 +2198,8 @@ namespace rx::ir{
                 }
 
                 context.builder.createCall(
-                    runtimeFunction("__rx_vec_push"),
-                    voidType(),
+                    IRHelper::runtimeFunction("__rx_vec_push"),
+                    IRHelper::voidType(),
                     {
                         vec,
                         element_address,
@@ -2212,7 +2225,7 @@ namespace rx::ir{
 
                 IRType ir_element = lowerType(element_type);
                 if (element_type.isUnit()) {
-                    ir_element = integerType(8);
+                    ir_element = IRHelper::integerType(8);
                 }
 
                 // Runtime 将删除的元素写到这里
@@ -2220,8 +2233,8 @@ namespace rx::ir{
                     context.builder.createAlloca(ir_element);
 
                 context.builder.createCall(
-                    runtimeFunction("__rx_vec_remove"),
-                    voidType(),
+                    IRHelper::runtimeFunction("__rx_vec_remove"),
+                    IRHelper::voidType(),
                     {
                         vec,
                         arguments[1],
