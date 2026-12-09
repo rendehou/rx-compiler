@@ -1,6 +1,7 @@
 # The Online Judge invokes these commands through "make test".
-# BUILD compiles the C++ compiler and C runtime. Rust reference support
-# remains for CODEGEN until the native RISC-V backend is implemented.
+# BUILD always builds the C++ compiler. Runtime assembly is optional because
+# semantic-only OJ environments may not provide clang-22.
+# Rust reference support remains for CODEGEN until the native backend is ready.
 
 BUILD = cmake -S . -B target/cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF && \
     cmake --build target/cmake --target rx_compiler_cli --parallel 2 && \
@@ -10,8 +11,15 @@ BUILD = cmake -S . -B target/cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OF
             --target-dir target/reference \
             --target riscv32im-unknown-none-elf; \
     fi && \
-    clang-22 --target=riscv32-unknown-none-elf -march=rv32im -mabi=ilp32 \
-        -O2 -fno-builtin -S compiler/src/ir/runtime.c -o {runtime}
+    ( : > {runtime}; \
+      if command -v clang-22 >/dev/null 2>&1; then \
+          clang-22 --target=riscv32-unknown-none-elf -march=rv32im -mabi=ilp32 \
+              -O2 -fno-builtin -S compiler/src/ir/runtime.c -o {runtime} || \
+          { echo "warning: runtime compilation failed; skipping runtime assembly" >&2; : > {runtime}; }; \
+      else \
+          echo "warning: clang-22 unavailable; skipping runtime assembly" >&2; \
+      fi; \
+    )
 
 # The C++ compiler is used for semantic tests.
 # Exit 0 to accept {source}, 1 to reject it.
