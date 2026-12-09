@@ -1,6 +1,6 @@
 # The Online Judge invokes these commands through "make test".
-# BUILD compiles the C++ compiler once. If Cargo is available, it also builds
-# the Rust reference runtime used by the default IR/CODEGEN commands.
+# BUILD compiles the C++ compiler and C runtime. Rust reference support
+# remains for CODEGEN until the native RISC-V backend is implemented.
 
 BUILD = cmake -S . -B target/cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF && \
     cmake --build target/cmake --target rx_compiler_cli --parallel 2 && \
@@ -9,17 +9,16 @@ BUILD = cmake -S . -B target/cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OF
             --manifest-path crates/rx/Cargo.toml \
             --target-dir target/reference \
             --target riscv32im-unknown-none-elf; \
-    fi && : > {runtime}
+    fi && \
+    clang-22 --target=riscv32-unknown-none-elf -march=rv32im -mabi=ilp32 \
+        -O2 -fno-builtin -S compiler/src/ir/runtime.c -o {runtime}
 
 # The C++ compiler is used for semantic tests.
 # Exit 0 to accept {source}, 1 to reject it.
 SEMANTIC = target/cmake/rx_compiler_cli {source}
 
-# The following commands retain the template's Rust reference implementation
-# for IR/codegen testing. They require the Rust target and Clang 22.
-IR = RUST_MIN_STACK=16777216 RX_SOURCE={source} $(REFERENCE_RUSTC) --crate-type=staticlib \
-    --emit=llvm-ir={output},link={output}.a -C opt-level=2 -C lto=fat \
-    crates/rx/src/entry.rs
+# IR uses the C++ IRGenerator and IRPrinter. CODEGEN still uses Rust reference.
+IR = target/cmake/rx_compiler_cli --stage ir {source} -o {output}
 
 CODEGEN = RUST_MIN_STACK=16777216 RX_SOURCE={source} $(REFERENCE_RUSTC) --crate-type=staticlib \
     --emit=asm={output},link={output}.a -C opt-level=2 -C lto=fat \

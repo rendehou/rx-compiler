@@ -4,6 +4,8 @@
 
 #include "rx/frontend/astbuilder.hpp"
 #include "rx/semantic/checker.hpp"
+#include "rx/ir/generator.hpp"
+#include "rx/ir/printer.hpp"
 
 #include <cstddef>
 #include <exception>
@@ -39,14 +41,26 @@ private:
 }  // namespace
 
 int main(int argc, char* argv[]) {
-    if (argc != 2) {
-        std::cerr << "usage: rx_compiler_cli <source.rx>\n";
+    bool emit_ir = false;
+    std::string source_path;
+    std::string output_path;
+
+    if (argc == 2) {
+        source_path = argv[1];
+    } else if (argc == 6 && std::string(argv[1]) == "--stage" &&
+               std::string(argv[2]) == "ir" && std::string(argv[4]) == "-o") {
+        emit_ir = true;
+        source_path = argv[3];
+        output_path = argv[5];
+    } else {
+        std::cerr << "usage: rx_compiler_cli <source.rx>\n"
+                  << "   or: rx_compiler_cli --stage ir <source.rx> -o <output.ll>\n";
         return 1;
     }
 
-    std::ifstream file(argv[1], std::ios::binary);
+    std::ifstream file(source_path, std::ios::binary);
     if (!file) {
-        std::cerr << "cannot open source file: " << argv[1] << '\n';
+        std::cerr << "cannot open source file: " << source_path << '\n';
         return 1;
     }
 
@@ -79,7 +93,19 @@ int main(int argc, char* argv[]) {
         }
 
         rx::semantic::Checker checker;
-        return checker.checkProgram(program) ? 0 : 1;
+        if (!checker.checkProgram(program)) return 1;
+        if (!emit_ir) return 0;
+
+        rx::ir::IRGenerator generator(checker.getInfo());
+        rx::ir::IRModule module = generator.generateProgram(*program);
+        rx::ir::IRPrinter printer(module);
+        std::ofstream output(output_path, std::ios::binary);
+        if (!output) {
+            std::cerr << "cannot open output file: " << output_path << '\n';
+            return 1;
+        }
+        printer.print(output);
+        return output.good() ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << "compiler error: " << error.what() << '\n';
         return 1;

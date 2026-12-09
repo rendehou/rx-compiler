@@ -66,6 +66,9 @@ add_library(rx_compiler STATIC
     compiler/src/semantic/declaration.cpp
     compiler/src/semantic/scope.cpp
     compiler/src/semantic/type.cpp
+    compiler/src/ir/builder.cpp
+    compiler/src/ir/generator.cpp
+    compiler/src/ir/printer.cpp
     ${RX_ANTLR_GENERATED_SOURCES}
 )
 
