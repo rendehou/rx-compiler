@@ -407,4 +407,417 @@ namespace rx::codegen {
             throw std::runtime_error("Value is not addressable");
         }
     }
+
+    // 基本块标签需要带上函数名，避免不同函数的 bb0 重名
+    std::string blockLabel(const ir::IRFunction& function, ir::BlockId id) {
+        return ".L" + function.name + "_bb" + std::to_string(id);
+    }
+
+    // 下面是框架函数
+    // 从整个 IRModule 开始生成汇编
+    void CodeGenerator::generate(std::ostream& out) {
+        out_ = &out;
+
+        generateGlobals();
+
+        for (const ir::IRFunction& function : module_.functions) {
+            generateFunction(function);
+        }
+
+        out_ = nullptr;
+    }
+
+    // 生成模块中的全局变量
+    void CodeGenerator::generateGlobals() {
+        for (const ir::IRGlobal& global : module_.globals) {
+            if (global.is_constant) {
+                *out_ << "\t.section .rodata\n";
+            } else {
+                *out_ << "\t.data\n";
+            }
+
+            *out_ << "\t.balign " << alignOf(global.type) << "\n";
+            *out_ << "\t.globl " << global.name << "\n";
+            *out_ << global.name << ":\n";
+
+            const std::size_t size = sizeOf(global.type);
+
+            switch (global.initializer.kind) {
+                case ir::IRValueKind::IntegerConstant:
+                    switch (size) {
+                        case 1:
+                            *out_ << "\t.byte " << global.initializer.integer << "\n";
+                            break;
+                        case 2:
+                            *out_ << "\t.half " << global.initializer.integer << "\n";
+                            break;
+                        case 4:
+                            *out_ << "\t.word " << global.initializer.integer << "\n";
+                            break;
+                        case 8:
+                            *out_ << "\t.dword " << global.initializer.integer << "\n";
+                            break;
+                        default:
+                            throw std::runtime_error("Unknown global initializer");
+                    }
+                    break;
+
+                case ir::IRValueKind::Global:
+                    *out_ << "\t.word " << global.initializer.name << "\n";
+                    break;
+
+                case ir::IRValueKind::Null:
+                case ir::IRValueKind::ZeroInitializer:
+                case ir::IRValueKind::Undef:
+                case ir::IRValueKind::None:
+                    *out_ << "\t.zero " << size << "\n";
+                    break;
+
+                default:
+                    throw std::runtime_error("Unknown global initializer");
+            }
+        }
+    }
+
+    // 生成一个函数，先建立栈帧，然后逐个生成基本块
+    void CodeGenerator::generateFunction(const ir::IRFunction& function) {
+        if (function.is_declaration) return;
+
+        function_ = &function;
+
+        buildFrame(function);
+
+        *out_ << "\n.text\n";
+        *out_ << "\t.globl " << function.name << "\n";
+        *out_ << function.name << ":\n";
+
+        enterFunction();
+
+        for (const ir::IRBasicBlock& block : function.blocks) {
+            generateBlock(block);
+        }
+    }
+
+    // 生成一个基本块，先输出标签，然后依次翻译指令
+    void CodeGenerator::generateBlock(const ir::IRBasicBlock& block) {
+        *out_ << blockLabel(*function_, block.id) << ":\n";
+
+        for (const ir::IRInstruction& inst : block.instructions) {
+            generateInstruction(inst);
+        }
+    }
+
+    // 根据IR类型，分发到对应的汇编生成函数
+    void CodeGenerator::generateInstruction(const ir::IRInstruction& inst) {
+        switch (inst.opcode) {
+            case ir::IROpcode::Add:
+            case ir::IROpcode::Sub:
+            case ir::IROpcode::Mul:
+            case ir::IROpcode::SDiv:
+            case ir::IROpcode::UDiv:
+            case ir::IROpcode::SRem:
+            case ir::IROpcode::URem:
+            case ir::IROpcode::And:
+            case ir::IROpcode::Or:
+            case ir::IROpcode::Xor:
+            case ir::IROpcode::Shl:
+            case ir::IROpcode::LShr:
+            case ir::IROpcode::AShr:
+                emitBinary(inst);
+                break;
+
+            case ir::IROpcode::ICmp:
+                emitICmp(inst);
+                break;
+
+            case ir::IROpcode::Trunc:
+            case ir::IROpcode::ZExt:
+            case ir::IROpcode::SExt:
+            case ir::IROpcode::BitCast:
+            case ir::IROpcode::PtrToInt:
+            case ir::IROpcode::IntToPtr:
+                emitCast(inst);
+                break;
+
+            case ir::IROpcode::Load:
+                emitLoad(inst);
+                break;
+
+            case ir::IROpcode::Store:
+                emitStore(inst);
+                break;
+
+            case ir::IROpcode::GetElementPtr:
+                emitGEP(inst);
+                break;
+
+            case ir::IROpcode::Call:
+                emitCall(inst);
+                break;
+
+            case ir::IROpcode::Br:
+            case ir::IROpcode::CondBr:
+                emitBranch(inst);
+                break;
+
+            case ir::IROpcode::Ret:
+                emitReturn(inst);
+                break;
+
+            case ir::IROpcode::Alloca:// Alloca在build栈帧的时候已经分配
+                break;
+
+            case ir::IROpcode::Phi:
+                throw std::runtime_error("Phi should be eliminated before codegen");
+
+            case ir::IROpcode::Unreachable:
+                *out_ << "\tebreak\n";
+                break;
+
+            case ir::IROpcode::ExtractValue:
+            case ir::IROpcode::InsertValue:
+            case ir::IROpcode::Select:
+                throw std::runtime_error("Instruction not implemented yet");
+        }
+    }
+
+    // 具体将每种情况翻译成汇编的函数
+    // 根据类型读取指令
+    const char* loadOpcode(const ir::IRType& type) {
+        if (type.kind == ir::IRTypeKind::Pointer) return "lw";
+
+        if (type.kind == ir::IRTypeKind::Integer) {
+            switch (type.bits) {
+                case 1:
+                case 8: return "lbu";
+                case 16: return "lhu";
+                case 32: return "lw";
+            }
+        }
+
+        throw std::runtime_error("Unknown load type");
+    }
+
+    // 根据类型写入指令
+    const char* storeOpcode(const ir::IRType& type) {
+        if (type.kind == ir::IRTypeKind::Pointer) return "sw";
+
+        if (type.kind == ir::IRTypeKind::Integer) {
+            switch (type.bits) {
+                case 1: return "sb";
+                case 8: return "sb";
+                case 16: return "sh";
+                case 32: return "sw";
+            }
+        }
+        throw std::runtime_error("Unknown store type");
+    }
+
+    // 将二元运算翻译为对应的RISC-V
+    void CodeGenerator::emitBinary(const ir::IRInstruction& inst) {
+        loadValue(inst.operands[0], PhysReg::T0);
+        loadValue(inst.operands[1], PhysReg::T1);
+
+        const char* op = nullptr;
+        *out_ << "\t" << op << " t2, t0, t1\n";
+
+        saveValue(inst.result, PhysReg::T2);
+    }
+
+    // 将整数比较转换为RISC-V
+    void CodeGenerator::emitICmp(const ir::IRInstruction& inst) {
+        loadValue(inst.operands[0], PhysReg::T0);
+        loadValue(inst.operands[1], PhysReg::T1);
+
+        switch (inst.predicate) {
+            case ir::IRPredicate::EQ:
+                *out_ << "\txor t2, t0, t1\n";
+                *out_ << "\tseqz t2, t2\n";
+                break;
+
+            case ir::IRPredicate::NE:
+                *out_ << "\txor t2, t0, t1\n";
+                *out_ << "\tsnez t2, t2\n";
+                break;
+
+            case ir::IRPredicate::SLT:
+                *out_ << "\tslt t2, t0, t1\n";
+                break;
+
+            case ir::IRPredicate::SLE:
+                *out_ << "\tslt t2, t1, t0\n";
+                *out_ << "\txori t2, t2, 1\n";
+                break;
+
+            case ir::IRPredicate::SGT:
+                *out_ << "\tslt t2, t1, t0\n";
+                break;
+
+            case ir::IRPredicate::SGE:
+                *out_ << "\tslt t2, t0, t1\n";
+                *out_ << "\txori t2, t2, 1\n";
+                break;
+
+            case ir::IRPredicate::ULT:
+                *out_ << "\tsltu t2, t0, t1\n";
+                break;
+
+            case ir::IRPredicate::ULE:
+                *out_ << "\tsltu t2, t1, t0\n";
+                *out_ << "\txori t2, t2, 1\n";
+                break;
+
+            case ir::IRPredicate::UGT:
+                *out_ << "\tsltu t2, t1, t0\n";
+                break;
+
+            case ir::IRPredicate::UGE:
+                *out_ << "\tsltu t2, t0, t1\n";
+                *out_ << "\txori t2, t2, 1\n";
+                break;
+        }
+
+        saveValue(inst.result, PhysReg::T2);
+    }
+
+    // 生成整数或指针转换
+    void CodeGenerator::emitCast(const ir::IRInstruction& inst) {
+        const ir::IRType& source_type = inst.operands[0].type;
+        const ir::IRType& target_type = inst.result.type;
+
+        loadValue(inst.operands[0], PhysReg::T0);
+
+        switch (inst.opcode) {
+            case ir::IROpcode::Trunc: {
+                unsigned bits = target_type.bits;
+
+                if (bits < 32) {
+                    unsigned mask = (1u << bits) - 1;
+
+                    if (mask <= 2047) {
+                        *out_ << "\tandi t2, t0, " << mask << "\n";
+                    } else {
+                        *out_ << "\tli t1, " << mask << "\n";
+                        *out_ << "\tand t2, t0, t1\n";
+                    }
+                } else {
+                    *out_ << "\tmv t2, t0\n";
+                }
+                break;
+            }
+
+            case ir::IROpcode::ZExt: {
+                unsigned bits = source_type.bits;
+
+                if (bits < 32) {
+                    unsigned mask = (1u << bits) - 1;
+
+                    if (mask <= 2047) {
+                        *out_ << "\tandi t2, t0, " << mask << "\n";
+                    } else {
+                        *out_ << "\tli t1, " << mask << "\n";
+                        *out_ << "\tand t2, t0, t1\n";
+                    }
+                } else {
+                    *out_ << "\tmv t2, t0\n";
+                }
+                break;
+            }
+
+            case ir::IROpcode::SExt: {
+                unsigned bits = source_type.bits;
+
+                if (bits < 32) {
+                    unsigned shift = 32 - bits;
+                    *out_ << "\tslli t2, t0, " << shift << "\n";
+                    *out_ << "\tsrai t2, t2, " << shift << "\n";
+                } else {
+                    *out_ << "\tmv t2, t0\n";
+                }
+                break;
+            }
+
+            case ir::IROpcode::BitCast:
+            case ir::IROpcode::PtrToInt:
+            case ir::IROpcode::IntToPtr:
+                *out_ << "\tmv t2, t0\n";
+                break;
+
+            default:
+                throw std::runtime_error("Invalid cast opcode");
+        }
+
+        saveValue(inst.result, PhysReg::T2);
+    }
+
+    // 从内存中读取数据，并保存为SSA
+    void CodeGenerator::emitLoad(const ir::IRInstruction& inst) {
+        if (!isScalar(inst.result.type)) {
+            throw std::runtime_error("Aggregate load is not implemented yet");
+        }
+
+        loadValue(inst.operands[0], PhysReg::T0);
+        const char* op = loadOpcode(inst.result.type);
+        *out_ << "\t" << op << " t1, 0(t0)\n";
+
+        if (inst.result.type.kind == ir::IRTypeKind::Integer && inst.result.type.bits == 1) {
+            *out_ << "\tandi t1, t1, 1\n";
+        }
+        saveValue(inst.result, PhysReg::T1);
+    }
+
+    // 将一个 SSA 值写入指针指向的内存
+    void CodeGenerator::emitStore(const ir::IRInstruction& inst) {
+        const ir::IRValue& value = inst.operands[0];
+        const ir::IRValue& address = inst.operands[1];
+
+        if (!isScalar(value.type)) {
+            throw std::runtime_error("Aggregate store is not implemented yet");
+        }
+
+        loadValue(address, PhysReg::T0);
+        loadValue(value, PhysReg::T1);
+
+        if (value.type.kind == ir::IRTypeKind::Integer && value.type.bits == 1) {
+            *out_ << "\tandi t1, t1, 1\n";
+        }
+
+        const char* op = storeOpcode(value.type);
+        *out_ << "\t" << op << " t1, 0(t0)\n";
+    }
+
+    // 将跳转转换为分支指令
+    void CodeGenerator::emitBranch(const ir::IRInstruction& inst) {
+        if (inst.opcode == ir::IROpcode::Br) {
+            *out_ << "\tj " << blockLabel(*function_, inst.targets[0]) << "\n";
+        } else {
+
+            loadValue(inst.operands[0], PhysReg::T0);
+
+            *out_ << "\tbnez t0, " << blockLabel(*function_, inst.targets[0]) << "\n";
+
+            *out_ << "\tj " << blockLabel(*function_, inst.targets[1]) << "\n";
+        }
+    }
+
+    // 将函数返回值写入调用者提供的返回区，然后退出函数
+    void CodeGenerator::emitReturn(const ir::IRInstruction& inst) {
+        if (function_->return_type.kind != ir::IRTypeKind::Void) {
+            if (!isScalar(function_->return_type)) {
+                throw std::runtime_error("Aggregate return is not implemented yet");
+            }
+
+            loadValue(inst.operands[0], PhysReg::T0);
+
+            stackLoad(PhysReg::T1, frame_.incoming_ret_offset, false);
+
+            if (function_->return_type.kind == ir::IRTypeKind::Integer && function_->return_type.bits == 1) {
+                *out_ << "\tandi t0, t0, 1\n";
+            }
+
+            *out_ << "\t" << storeOpcode(function_->return_type) << " t0, 0(t1)\n";
+        }
+
+        exitFunction();
+    }
 } 

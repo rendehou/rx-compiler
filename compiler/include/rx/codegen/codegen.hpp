@@ -11,7 +11,7 @@
 namespace rx::codegen {
 
     enum class PhysReg {// 物理寄存器
-        Zero, RA, SP,
+        Zero, RA, SP,//0，返回值，栈指针
         T0, T1, T2, T3,
         A0, A1, A2, A3, A4, A5, A6, A7,
         S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11
@@ -43,7 +43,7 @@ namespace rx::codegen {
         int outgoing_args_offset = 0;
         std::size_t outgoing_args_size = 0;
 
-        std::unordered_map<ir::ValueId, ValueLocation> values;
+        std::unordered_map<ir::ValueId, ValueLocation> values;// 用于追踪SSA
 
         // 需要保证函数进行过程中被调用者的s寄存器不变
         std::vector<PhysReg> used_registers; // 使用的s寄存器
@@ -97,6 +97,11 @@ namespace rx::codegen {
         void emitCall(const ir::IRInstruction& inst);
         void emitBranch(const ir::IRInstruction& inst);
         void emitReturn(const ir::IRInstruction& inst);
+
+        // 函数入口与退出
+        void enterFunction();
+        void initializeParameters();
+        void exitFunction();
 
         bool isExternalFunction(const std::string& name) const;// 判断是否为内部函数
     };
