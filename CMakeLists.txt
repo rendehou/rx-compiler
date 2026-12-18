@@ -69,6 +69,7 @@ add_library(rx_compiler STATIC
     compiler/src/ir/builder.cpp
     compiler/src/ir/generator.cpp
     compiler/src/ir/printer.cpp
+    compiler/src/codegen/codegen.cpp
     ${RX_ANTLR_GENERATED_SOURCES}
 )
 

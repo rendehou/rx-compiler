@@ -6,6 +6,7 @@
 #include "rx/semantic/checker.hpp"
 #include "rx/ir/generator.hpp"
 #include "rx/ir/printer.hpp"
+#include "rx/codegen/codegen.hpp"
 
 #include <cstddef>
 #include <exception>
@@ -41,20 +42,25 @@ private:
 }  // namespace
 
 int main(int argc, char* argv[]) {
-    bool emit_ir = false;
+    std::string stage = "semantic";
     std::string source_path;
     std::string output_path;
 
     if (argc == 2) {
         source_path = argv[1];
     } else if (argc == 6 && std::string(argv[1]) == "--stage" &&
-               std::string(argv[2]) == "ir" && std::string(argv[4]) == "-o") {
-        emit_ir = true;
+               std::string(argv[4]) == "-o") {
+        stage = argv[2];
+        if (stage != "ir" && stage != "codegen") {
+            std::cerr << "unknown compiler stage: " << stage << '\n';
+            return 1;
+        }
         source_path = argv[3];
         output_path = argv[5];
     } else {
         std::cerr << "usage: rx_compiler_cli <source.rx>\n"
-                  << "   or: rx_compiler_cli --stage ir <source.rx> -o <output.ll>\n";
+                  << "   or: rx_compiler_cli --stage ir <source.rx> -o <output.ll>\n"
+                  << "   or: rx_compiler_cli --stage codegen <source.rx> -o <output.s>\n";
         return 1;
     }
 
@@ -94,20 +100,29 @@ int main(int argc, char* argv[]) {
 
         rx::semantic::Checker checker;
         if (!checker.checkProgram(program)) return 1;
-        if (!emit_ir) return 0;
+        if (stage == "semantic") return 0;
 
-        rx::ir::IRGenerator generator(checker.getInfo());
-        rx::ir::IRModule module = generator.generateProgram(*program);
-        rx::ir::IRPrinter printer(module);
+        rx::ir::IRGenerator ir_generator(checker.getInfo());
+        rx::ir::IRModule module = ir_generator.generateProgram(*program);
+
         std::ofstream output(output_path, std::ios::binary);
         if (!output) {
             std::cerr << "cannot open output file: " << output_path << '\n';
             return 1;
         }
-        printer.print(output);
+
+        if (stage == "ir") {
+            rx::ir::IRPrinter printer(module);
+            printer.print(output);
+        } else {
+            rx::codegen::CodeGenerator code_generator(module);
+            code_generator.generate(output);
+        }
+
         return output.good() ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << "compiler error: " << error.what() << '\n';
         return 1;
     }
 }
+
