@@ -201,53 +201,58 @@ namespace rx::codegen {
     // 先扫描整个函数，分配所需寄存器和栈空间
     void CodeGenerator::buildFrame(const ir::IRFunction& function) {
         frame_ = FrameLayout{};
+
         std::size_t cursor = 0;
         std::size_t next_register = 0;
-        
-        for (const ir::IRValue& parameter : function.parameters) {// 参数也是 IRValue
-            allocateValue(frame_, parameter, cursor, next_register,
-                        sizeOf(parameter.type), alignOf(parameter.type), false);
+
+        // 参数也需要分配存储位置
+        for (const ir::IRValue& parameter : function.parameters) {
+            allocateValue(
+                frame_, parameter, cursor, next_register,
+                sizeOf(parameter.type), alignOf(parameter.type), false
+            );
         }
 
-        // 所有基本块共用同一个栈帧
+        // 所有基本块共用一个栈帧
         std::size_t max_outgoing_size = 0;
         std::size_t max_outgoing_align = 4;
+
         for (const ir::IRBasicBlock& block : function.blocks) {
             for (const ir::IRInstruction& inst : block.instructions) {
-                // 为alloca对象分配地址
-                if (inst.opcode == ir::IROpcode::Alloca) {// 返回对象地址
+
+                // 为Alloca对象分配地址
+                if (inst.opcode == ir::IROpcode::Alloca) {
                     const std::size_t size = sizeOf(inst.source_type);
-                    const std::size_t alignment = inst.alignment != 0 ? inst.alignment : alignOf(inst.source_type);
+                    const std::size_t alignment = (inst.alignment != 0) ? inst.alignment : alignOf(inst.source_type);
 
                     ValueLocation location;
                     location.kind = LocationKind::Alloca;
 
                     location.offset = static_cast<int>(reserve(cursor, std::max(std::size_t(1), size), alignment));
                     location.size = size;
+
                     frame_.values[inst.result.id] = location;
-                } else if (inst.has_result) { //其他SSA结果
-                    allocateValue(frame_, inst.result, cursor, next_register,
-                                sizeOf(inst.result.type), alignOf(inst.result.type),
-                                inst.opcode == ir::IROpcode::Call);
+                }
+                else if (inst.has_result) {
+                    allocateValue(
+                        frame_, inst.result, cursor, next_register,
+                        sizeOf(inst.result.type), alignOf(inst.result.type),
+                        inst.opcode == ir::IROpcode::Call
+                    );
                 }
 
-                // 为函数调用预留参数缓冲区
+                // 计算函数调用需要的参数空间
                 if (inst.opcode == ir::IROpcode::Call) {
-
                     std::size_t args_size = 0;
 
                     if (isExternalFunction(inst.callee.name)) {
-
-                        // 外部函数前8个参数使用a0-a7，余下的放在栈里
-                        for (std::size_t i = 8; i < inst.operands.size(); ++i) {
-                            args_size = alignTo(args_size, 4);
-                            args_size += 4;
+                        // 外部调用前8个参数使用寄存器，剩余参数暂存在栈帧中
+                        if (inst.operands.size() > 8) {
+                            args_size = (inst.operands.size() - 8) * 4;
                         }
-                        max_outgoing_align = std::max(max_outgoing_align, std::size_t(4));
                     }
                     else {
-
-                        // 内部函数使用自己的参数缓冲区
+                        // 内部调用的所有参数都放入缓冲区
                         for (const ir::IRValue& argument : inst.operands) {
                             const std::size_t alignment = alignOf(argument.type);
 
@@ -260,26 +265,28 @@ namespace rx::codegen {
 
                     max_outgoing_size = std::max(max_outgoing_size, args_size);
                 }
-
             }
         }
 
         // 不同调用不会同时使用这块区域，按最大的一次调用预留空间
         frame_.outgoing_args_size = max_outgoing_size;
+
         if (max_outgoing_size != 0) {
             frame_.outgoing_args_offset = static_cast<int>(reserve(cursor, max_outgoing_size, max_outgoing_align));
         }
 
         frame_.incoming_args_offset = static_cast<int>(reserve(cursor, 4, 4));
         frame_.incoming_ret_offset = static_cast<int>(reserve(cursor, 4, 4));
-
         frame_.ra_offset = static_cast<int>(reserve(cursor, 4, 4));
+
         for (PhysReg reg : frame_.used_registers) {
             frame_.saved_register_offsets[reg] = static_cast<int>(reserve(cursor, 4, 4));
         }
 
         frame_.frame_size = static_cast<int>(alignTo(cursor, 16));
     }
+
+
 
     // 计算栈上地址
     void CodeGenerator::stackAddress(PhysReg dst, int offset) {
@@ -813,32 +820,48 @@ namespace rx::codegen {
         saveValue(inst.result, PhysReg::T2);
     }
 
-    // 从内存中读取数据，并保存为SSA
+    // 从内存中读取数据，并保存为 SSA
     void CodeGenerator::emitLoad(const ir::IRInstruction& inst) {
-        if (!isScalar(inst.result.type)) {
-            throw std::runtime_error("Aggregate load is not implemented yet");
+
+        // 聚合类型需要复制到SSA对应的栈槽
+        if (isAggregateType(inst.result.type)) {
+            loadValue(inst.operands[0], PhysReg::T0);
+            loadValueAddress(inst.result, PhysReg::T1);
+
+            copyBytes(PhysReg::T1, PhysReg::T0, sizeOf(inst.result.type));
+            return;
         }
 
+        // 标量直接读取到寄存器
         loadValue(inst.operands[0], PhysReg::T0);
+
         const char* op = loadOpcode(inst.result.type);
         *out_ << "\t" << op << " t1, 0(t0)\n";
 
         if (inst.result.type.kind == ir::IRTypeKind::Integer && inst.result.type.bits == 1) {
             *out_ << "\tandi t1, t1, 1\n";
         }
+
         saveValue(inst.result, PhysReg::T1);
     }
 
+
+    
     // 将一个 SSA 值写入指针指向的内存
     void CodeGenerator::emitStore(const ir::IRInstruction& inst) {
         const ir::IRValue& value = inst.operands[0];
         const ir::IRValue& address = inst.operands[1];
 
-        if (!isScalar(value.type)) {
-            throw std::runtime_error("Aggregate store is not implemented yet");
+        loadValue(address, PhysReg::T0);
+
+        // 聚合类型需要将整个对象复制到目标地址
+        if (isAggregateType(value.type)) {
+            loadValueAddress(value, PhysReg::T1);
+
+            copyBytes(PhysReg::T0, PhysReg::T1, sizeOf(value.type));
+            return;
         }
 
-        loadValue(address, PhysReg::T0);
         loadValue(value, PhysReg::T1);
 
         if (value.type.kind == ir::IRTypeKind::Integer && value.type.bits == 1) {
@@ -848,6 +871,7 @@ namespace rx::codegen {
         const char* op = storeOpcode(value.type);
         *out_ << "\t" << op << " t1, 0(t0)\n";
     }
+
 
     // 将跳转转换为分支指令
     void CodeGenerator::emitBranch(const ir::IRInstruction& inst) {
@@ -865,24 +889,37 @@ namespace rx::codegen {
 
     // 将函数返回值写入调用者提供的返回区，然后退出函数
     void CodeGenerator::emitReturn(const ir::IRInstruction& inst) {
+
         if (function_->return_type.kind != ir::IRTypeKind::Void) {
-            if (!isScalar(function_->return_type)) {
-                throw std::runtime_error("Aggregate return is not implemented yet");
+
+            if (isAggregateType(function_->return_type)) {
+
+                // 获取返回对象和调用者提供的目标地址
+                loadValueAddress(inst.operands[0], PhysReg::T0);
+                stackLoad(PhysReg::T1, frame_.incoming_ret_offset, false);
+                copyBytes(PhysReg::T1, PhysReg::T0, sizeOf(function_->return_type));
+
             }
+            else if (isScalar(function_->return_type)) {
 
-            loadValue(inst.operands[0], PhysReg::T0);
+                loadValue(inst.operands[0], PhysReg::T0);
+                stackLoad(PhysReg::T1, frame_.incoming_ret_offset, false);
 
-            stackLoad(PhysReg::T1, frame_.incoming_ret_offset, false);
+                if (function_->return_type.kind == ir::IRTypeKind::Integer && function_->return_type.bits == 1) {
+                    *out_ << "\tandi t0, t0, 1\n";
+                }
 
-            if (function_->return_type.kind == ir::IRTypeKind::Integer && function_->return_type.bits == 1) {
-                *out_ << "\tandi t0, t0, 1\n";
+                *out_ << "\t" << storeOpcode(function_->return_type) << " t0, 0(t1)\n";
             }
-
-            *out_ << "\t" << storeOpcode(function_->return_type) << " t0, 0(t1)\n";
+            else {
+                throw std::runtime_error(
+                    "Unsupported return type"
+                );
+            }
         }
-
         exitFunction();
     }
+
 
     void CodeGenerator::enterFunction() {
 
@@ -903,47 +940,71 @@ namespace rx::codegen {
         stackStore(PhysReg::A1, frame_.incoming_ret_offset, false);
     }
 
+    
     void CodeGenerator::initializeParameters() {
 
         if (function_->parameters.empty()) {
             return;
         }
 
-        stackLoad(PhysReg::T0, frame_.incoming_args_offset, false);
         std::size_t offset = 0;
 
         for (const ir::IRValue& parameter : function_->parameters) {
 
-            // 按照参数类型对齐
             offset = alignTo(offset, alignOf(parameter.type));
 
-            if (!isScalar(parameter.type)) {
-                throw std::runtime_error(
-                    "Aggregate parameter Error"
-                );
+            if (parameter.type.kind == ir::IRTypeKind::Void) {
+                continue;
             }
-            // 读取参数
-            const char* op = loadOpcode(parameter.type);
 
-            if (offset <= 2047) {
-                *out_ << "\t" << op << " t1, " << offset << "(t0)\n";
+            // 每个参数都从调用者提供的缓冲区中读取
+            stackLoad(PhysReg::T0, frame_.incoming_args_offset, false);
+
+            if (isAggregateType(parameter.type)) {
+
+                loadValueAddress(parameter, PhysReg::T1);
+
+                // 将T0移动到当前参数的缓冲区
+                if (offset <= 2047) {
+                    *out_ << "\taddi t0, t0, " << offset << "\n";
+                }
+                else {
+                    *out_ << "\tli t2, " << offset << "\n";
+                    *out_ << "\tadd t0, t0, t2\n";
+                }
+
+                copyBytes(PhysReg::T1, PhysReg::T0, sizeOf(parameter.type));
+            }
+            else if (isScalar(parameter.type)) {
+
+                // 标量直接读取
+                const char* op = loadOpcode(parameter.type);
+
+                if (offset <= 2047) {
+                    *out_ << "\t" << op << " t1, " << offset << "(t0)\n";
+                }
+                else {
+                    *out_ << "\tli t2, " << offset << "\n";
+                    *out_ << "\tadd t2, t0, t2\n";
+                    *out_ << "\t" << op << " t1, 0(t2)\n";
+                }
+
+                if (parameter.type.kind == ir::IRTypeKind::Integer && parameter.type.bits == 1) {
+                    *out_ << "\tandi t1, t1, 1\n";
+                }
+
+                saveValue(parameter, PhysReg::T1);
             }
             else {
-                *out_ << "\tli t2, " << offset << "\n";
-                *out_ << "\tadd t2, t0, t2\n";
-                *out_ << "\t" << op << " t1, 0(t2)\n";
+                throw std::runtime_error(
+                    "Unsupported parameter type"
+                );
             }
 
-            // bool保留最低位
-            if (parameter.type.kind == ir::IRTypeKind::Integer && parameter.type.bits == 1) {
-                *out_ << "\tandi t1, t1, 1\n";
-            }
-
-            // 保存到对应 SSA 位置
-            saveValue(parameter, PhysReg::T1);
             offset += sizeOf(parameter.type);
         }
     }
+
     void CodeGenerator::exitFunction() {
 
         // 从栈恢复s寄存器
@@ -1031,14 +1092,11 @@ namespace rx::codegen {
         saveValue(inst.result, PhysReg::T0);
     }
 
-    // 将函数调用转换为RISC-V
+    // 将函数调用转换为RISC-V，其中外部函数先使用寄存器，然后使用栈空间，内部函数为了方便直接全部放在栈上
     void CodeGenerator::emitCall(const ir::IRInstruction& inst) {
 
-        // 判断被调用函数是否为外部函数
         bool external = isExternalFunction(inst.callee.name);
 
-        
-        // 外部函数使用标准ABI
         if (external) {
 
             const PhysReg argument_registers[] = {
@@ -1109,7 +1167,6 @@ namespace rx::codegen {
                     *out_ << "\tsub sp, sp, t3\n";
                 }
 
-                // 将临时缓冲区中的参数复制到ABI规定的位置
                 for (std::size_t i = 0; i < stack_count; ++i) {
 
                     // 调整sp指针后，原来的栈帧相对于新指针向上移动了stack_size
@@ -1151,9 +1208,7 @@ namespace rx::codegen {
                         "Aggregate external return is not implemented yet"
                     );
                 }
-
-                if (inst.result.type.kind == ir::IRTypeKind::Integer &&
-                    inst.result.type.bits == 1) {
+                if (inst.result.type.kind == ir::IRTypeKind::Integer && inst.result.type.bits == 1) {
                     *out_ << "\tandi a0, a0, 1\n";
                 }
 
@@ -1164,51 +1219,62 @@ namespace rx::codegen {
         }
 
         // 内部函数使用自己的参数缓冲区 ABI
-        // 按照参数类型的对齐要求依次安排参数
         std::size_t offset = 0;
 
         for (const ir::IRValue& argument : inst.operands) {
 
-            if (!isScalar(argument.type)) {
+            if (argument.type.kind == ir::IRTypeKind::Void) {
+                continue;
+            }
+
+            offset = alignTo(offset, alignOf(argument.type));
+
+            if (isAggregateType(argument.type)) {//处理复合对象
+                loadValueAddress(argument, PhysReg::T0);
+
+                stackAddress(PhysReg::T1, frame_.outgoing_args_offset + static_cast<int>(offset));
+
+                copyBytes(PhysReg::T1, PhysReg::T0, sizeOf(argument.type));
+            }
+            else if (isScalar(argument.type)) {
+
+                loadValue(argument, PhysReg::T0);
+
+                if (argument.type.kind == ir::IRTypeKind::Integer && argument.type.bits == 1) {
+                    *out_ << "\tandi t0, t0, 1\n";
+                }
+
+                stackAddress(PhysReg::T1, frame_.outgoing_args_offset + static_cast<int>(offset));
+                *out_ << "\t" << storeOpcode(argument.type) << " t0, 0(t1)\n";
+            }
+            else {
                 throw std::runtime_error(
-                    "Aggregate internal argument is not implemented yet"
+                    "Unsupported internal argument type"
                 );
             }
-
-            // 参数偏移必须与buildFrame中的计算方式一致
-            offset = alignTo(offset, alignOf(argument.type));
-            loadValue(argument, PhysReg::T0);
-
-            if (argument.type.kind == ir::IRTypeKind::Integer && argument.type.bits == 1) {
-                *out_ << "\tandi t0, t0, 1\n";
-            }
-
-            // 计算参数在缓冲区中的地址
-            stackAddress( PhysReg::T1, frame_.outgoing_args_offset + static_cast<int>(offset));
-            *out_ << "\t" << storeOpcode(argument.type) << " t0, 0(t1)\n";
             offset += sizeOf(argument.type);
         }
 
-        // a0保存参数缓冲区地址
-        stackAddress( PhysReg::A0, frame_.outgoing_args_offset);
+        // a0存参数缓冲区地址
+        stackAddress(PhysReg::A0, frame_.outgoing_args_offset);
 
-        // a1保存返回值存储地址
+        // a1存返回值地址
         if (inst.has_result) {
 
-            if (!isScalar(inst.result.type)) {
-                throw std::runtime_error(
-                    "Aggregate internal return is not implemented yet"
-                );
+            if (isAggregateType(inst.result.type)) {
+                loadValueAddress(inst.result, PhysReg::A1);
             }
+            else {
+                const ValueLocation& location = frame_.values.at(inst.result.id);
 
-            const ValueLocation& location = frame_.values.at(inst.result.id);
-            stackAddress(PhysReg::A1, location.offset);
+                stackAddress(PhysReg::A1, location.offset);
+            }
         }
         else {
             *out_ << "\tli a1, 0\n";
         }
 
         *out_ << "\tcall " << inst.callee.name << "\n";
-    }
+
 
 } 
