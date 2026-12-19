@@ -18,6 +18,61 @@ namespace rx::codegen {
         return offset;
     }
 
+    // 复制一段内存，在dst和src中保存目标地址和源地址，复制过程中会移动这两个地址，不能再调用原先的地址
+    void CodeGenerator::copyBytes(
+        PhysReg dst,
+        PhysReg src,
+        std::size_t size
+    ) {
+        if (size == 0 || dst == src) return;
+
+        const char* d = registerName(dst);
+        const char* s = registerName(src);
+
+        const std::string prefix = ".Lrx_copy_" + std::to_string(copy_label_++);
+
+        const std::string forward = prefix + "_forward";
+        const std::string backward = prefix + "_backward";
+        const std::string done = prefix + "_done";
+
+        // 目标地址在源地址之前，或者两段内存不重叠
+        *out_ << "\tbeq " << d << ", " << s << ", " << done << "\n";
+        *out_ << "\tbltu " << d << ", " << s << ", " << forward << "\n";
+
+        *out_ << "\tli t2, " << size << "\n";
+        *out_ << "\tadd t2, " << s << ", t2\n";
+        *out_ << "\tbgeu " << d << ", t2, " << forward << "\n";
+
+        // 目标区域覆盖源区域时，从末尾开始复制
+        *out_ << "\tli t2, " << size << "\n";
+        *out_ << "\tadd " << d << ", " << d << ", t2\n";
+        *out_ << "\tadd " << s << ", " << s << ", t2\n";
+
+        *out_ << backward << ":\n";
+        *out_ << "\taddi " << d << ", " << d << ", -1\n";
+        *out_ << "\taddi " << s << ", " << s << ", -1\n";
+        *out_ << "\tlbu t3, 0(" << s << ")\n";
+        *out_ << "\tsb t3, 0(" << d << ")\n";
+        *out_ << "\taddi t2, t2, -1\n";
+        *out_ << "\tbnez t2, " << backward << "\n";
+        *out_ << "\tj " << done << "\n";
+
+        // 其他情况从头开始复制
+        *out_ << forward << ":\n";
+        *out_ << "\tli t2, " << size << "\n";
+
+        *out_ << prefix << "_loop:\n";
+        *out_ << "\tlbu t3, 0(" << s << ")\n";
+        *out_ << "\tsb t3, 0(" << d << ")\n";
+        *out_ << "\taddi " << s << ", " << s << ", 1\n";
+        *out_ << "\taddi " << d << ", " << d << ", 1\n";
+        *out_ << "\taddi t2, t2, -1\n";
+        *out_ << "\tbnez t2, " << prefix << "_loop\n";
+
+        *out_ << done << ":\n";
+    }
+
+
     // 计算结构体里某个字段的偏移
     const std::vector<ir::IRType>& fieldsOf(const ir::IRModule& module, const ir::IRType& type) {
         if (type.kind == ir::IRTypeKind::LiteralStruct) {

@@ -60,6 +60,7 @@ namespace rx::codegen {
         const ir::IRFunction* function_ = nullptr;
         std::ostream* out_ = nullptr;
         FrameLayout frame_;
+        std::size_t copy_label_ = 0;// 判断复制了几次
 
         // 空间计算辅助函数
         std::size_t sizeOf(const ir::IRType& type) const;
