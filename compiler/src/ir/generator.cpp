@@ -311,11 +311,11 @@ namespace rx::ir{
     }
 
 
-    IRValue IRGenerator::integerConstant(std::int64_t number) {
+    IRValue IRGenerator::integerConstant(std::int64_t number, unsigned bits) {
         IRValue value;
         value.kind = IRValueKind::IntegerConstant;
         value.type.kind = IRTypeKind::Integer;
-        value.type.bits = 32;
+        value.type.bits = bits;
         value.integer = number;
         return value;
     }
@@ -992,6 +992,23 @@ namespace rx::ir{
     ) {
         const semantic::BinaryInfo& info = info_.operations.getBinary(expr.node_id);
 
+        // 整数和 bool 仍然直接比较，其他类型先取两边的地址
+        const semantic::Type& type = info.operation_type;
+        if ((expr.op == ast::BinaryOperator::Equal || expr.op == ast::BinaryOperator::NotEqual) &&
+            !type.isInteger() && !type.isBool()) {
+            PlaceResult left = emitBasePlace(*expr.left, expr.node_id, semantic::AdjustmentRole::BinaryLeft, context);
+            if (!left.falls_through) return IRResult{false};
+
+            PlaceResult right = emitBasePlace(*expr.right, expr.node_id, semantic::AdjustmentRole::BinaryRight, context);
+            if (!right.falls_through) return IRResult{false};
+
+            IRValue value = emitEqual(left.place.address, right.place.address, type, context);
+            if (expr.op == ast::BinaryOperator::NotEqual) {
+                value = context.builder.createBinary(IROpcode::Xor, value, integerConstant(1, 1));
+            }
+            return IRResult{true, true, value};
+        }
+
         // 先生成左操作数
         IRResult left = emitOperand(
             *expr.left, expr.node_id,
@@ -1005,16 +1022,10 @@ namespace rx::ir{
         // 逻辑与、逻辑或需要短路求值
         if (expr.op == ast::BinaryOperator::LogicalAnd || expr.op == ast::BinaryOperator::LogicalOr) {
 
-            IRType bool_type;
-            bool_type.kind = IRTypeKind::Integer;
-            bool_type.bits = 1;
+            // 短路时保留左边的结果，执行了右边再覆盖
+            IRValue result_slot = context.builder.createAlloca(left.value.type);
+            context.builder.createStore(left.value, result_slot);
 
-            IRValue short_value;
-            short_value.kind = IRValueKind::IntegerConstant;
-            short_value.type = bool_type;
-            short_value.integer = expr.op == ast::BinaryOperator::LogicalOr ? 1 : 0;
-
-            BlockId left_block = context.builder.currentBlock();
             BlockId right_block = context.builder.createBlock("logic.right");
             BlockId merge_block = context.builder.createBlock("logic.end");
 
@@ -1041,39 +1052,15 @@ namespace rx::ir{
                 semantic::AdjustmentRole::BinaryRight, 0, context
             );
 
-            std::vector<IRPhiIncoming> incoming;
-
-            // 短路路径直接产生 false 或 true
-            IRPhiIncoming short_incoming;
-            short_incoming.value = short_value;
-            short_incoming.block = left_block;
-            incoming.push_back(short_incoming);
-
-            // 右侧正常结束时，加入右侧结果
             if (right.falls_through) {
-                BlockId right_end = context.builder.currentBlock();
-
+                context.builder.createStore(right.value, result_slot);
                 context.builder.createBr(merge_block);
-
-                IRPhiIncoming right_incoming;
-                right_incoming.value = right.value;
-                right_incoming.block = right_end;
-
-                incoming.push_back(right_incoming);
             }
 
-            // 合并控制流
             context.builder.setInsertPoint(merge_block);
-
-            IRValue value = context.builder.createPhi(
-                bool_type,
-                incoming
-            );
-
             IRResult result;
             result.has_value = true;
-            result.value = value;
-
+            result.value = context.builder.createLoad(left.value.type, result_slot);
             return result;
         }
 
@@ -1478,6 +1465,121 @@ namespace rx::ir{
             value,
             place.address
         );
+    }
+
+    IRValue IRGenerator::emitEqual(
+        const IRValue& left, const IRValue& right,
+        const semantic::Type& type, FunctionContext& context
+    ) {
+        IRBuilder& builder = context.builder;
+        if (type.isInteger() || type.isBool()) {
+            IRType ir_type = lowerType(type);
+            IRValue a = builder.createLoad(ir_type, left);
+            IRValue b = builder.createLoad(ir_type, right);
+            return builder.createICmp(IRPredicate::EQ, a, b);
+        }
+
+        // 引用和 Box 都要比较指向的内容
+        if (type.isReference() || type.isBox()) {
+            IRValue a = builder.createLoad(IRHelper::pointerType(), left);
+            IRValue b = builder.createLoad(IRHelper::pointerType(), right);
+            return emitEqual(a, b, *type.inner, context);
+        }
+
+        FunctionId id = ensureEqualHelper(type);
+        IRValue callee = IRHelper::runtimeFunction(module_.functions.at(id).name);
+        return builder.createCall(callee, IRHelper::integerType(1), {left, right});
+    }
+
+    FunctionId IRGenerator::ensureEqualHelper(const semantic::Type& type) {
+        for (const auto& entry : equal_helpers_) {
+            if (entry.first == type) return entry.second;
+        }
+
+        IRType ptr = IRHelper::pointerType();
+        IRType i32 = IRHelper::integerType(32);
+        IRValue left, right;
+        left.kind = right.kind = IRValueKind::Parameter;
+        left.type = right.type = ptr;
+        left.id = 0;
+        right.id = 1;
+
+        IRFunction function;
+        function.name = "$rx$equal$" + std::to_string(equal_helpers_.size());
+        function.return_type = IRHelper::integerType(1);
+        function.parameters = {left, right};
+
+        // 先记下函数编号，比较 Vec<Node> 的元素时还会用到 Node 的比较函数
+        FunctionId id = module_.functions.size();
+        module_.functions.push_back(function);
+        equal_helpers_.push_back({type, id});
+
+        FunctionContext context(module_, id, function.return_type);
+        IRBuilder& builder = context.builder;
+        BlockId entry = builder.createBlock("equal.entry");
+        BlockId fail = builder.createBlock("equal.fail");
+        builder.setInsertPoint(fail);
+        builder.createRet(integerConstant(0, 1));
+        builder.setInsertPoint(entry);
+
+        IRValue zero = integerConstant(0);
+        if (type.isStruct()) {
+            IRType ir_type = lowerType(type);
+            const auto& info = info_.symbols.getStruct(info_.symbols.getStructIdByName(type.struct_name));
+            for (const auto& field : info.fields) {
+                IRValue index = integerConstant(field.index);
+                IRValue a = builder.createGEP(ir_type, left, {zero, index});
+                IRValue b = builder.createGEP(ir_type, right, {zero, index});
+                IRValue equal = emitEqual(a, b, field.type, context);
+                BlockId next = builder.createBlock("equal.next");
+                builder.createCondBr(equal, next, fail);
+                builder.setInsertPoint(next);
+            }
+            builder.createRet(integerConstant(1, 1));
+            return id;
+        }
+
+        // 数组长度由类型确定，Vec 先比较长度，再取出数据地址
+        IRValue length = integerConstant(type.array_length);
+        if (type.isVec()) {
+            IRType header = IRHelper::vecHeaderType();
+            IRValue a = builder.createLoad(ptr, left);
+            IRValue b = builder.createLoad(ptr, right);
+            IRValue one = integerConstant(1);
+            length = builder.createLoad(i32, builder.createGEP(header, a, {zero, one}));
+            IRValue other_length = builder.createLoad(i32, builder.createGEP(header, b, {zero, one}));
+            IRValue same_length = builder.createICmp(IRPredicate::EQ, length, other_length);
+            BlockId data = builder.createBlock("equal.data");
+            builder.createCondBr(same_length, data, fail);
+            builder.setInsertPoint(data);
+            left = builder.createLoad(ptr, builder.createGEP(header, a, {zero, zero}));
+            right = builder.createLoad(ptr, builder.createGEP(header, b, {zero, zero}));
+        }
+
+        IRValue index_slot = builder.createAlloca(i32);
+        builder.createStore(zero, index_slot);
+        BlockId cond = builder.createBlock("equal.cond");
+        BlockId body = builder.createBlock("equal.body");
+        BlockId end = builder.createBlock("equal.end");
+        builder.createBr(cond);
+
+        builder.setInsertPoint(cond);
+        IRValue index = builder.createLoad(i32, index_slot);
+        IRValue more = builder.createICmp(IRPredicate::ULT, index, length);
+        builder.createCondBr(more, body, end);
+
+        builder.setInsertPoint(body);
+        IRType element = lowerType(*type.inner);
+        IRValue a = builder.createGEP(element, left, {index});
+        IRValue b = builder.createGEP(element, right, {index});
+        IRValue equal = emitEqual(a, b, *type.inner, context);
+        IRValue next = builder.createBinary(IROpcode::Add, index, integerConstant(1));
+        builder.createStore(next, index_slot);
+        builder.createCondBr(equal, cond, fail);
+
+        builder.setInsertPoint(end);
+        builder.createRet(integerConstant(1, 1));
+        return id;
     }
 
     IRResult IRGenerator::emitClone(
@@ -2180,10 +2282,8 @@ namespace rx::ir{
 
         FunctionId function_id = functions_.at(function_info.declaration_node);
 
-        const IRFunction& function = module_.functions.at(function_id);
-
         // 按照函数签名准备实参
-        std::vector<IRValue> arguments(function.parameters.size());
+        std::vector<IRValue> arguments(module_.functions.at(function_id).parameters.size());
 
         for (std::size_t i = 0; i < call.arguments.size(); ++i) {
 
@@ -2200,6 +2300,7 @@ namespace rx::ir{
             arguments[call.arguments[i].parameter_index] = argument.value;
         }
 
+        const IRFunction& function = module_.functions.at(function_id);
         // 创建函数地址并生成LLVM
         IRValue callee;
         callee.kind = IRValueKind::Global;
@@ -2265,9 +2366,7 @@ namespace rx::ir{
         FunctionId function_id =
             functions_.at(function_info.declaration_node);
 
-        const IRFunction& function = module_.functions.at(function_id);
-
-        std::vector<IRValue> arguments(function.parameters.size());
+        std::vector<IRValue> arguments(module_.functions.at(function_id).parameters.size());
 
         // 生成 receiver
         IRResult receiver = emitOperand(
@@ -2298,6 +2397,7 @@ namespace rx::ir{
             arguments[call.arguments[i].parameter_index] = argument.value;
         }
 
+        const IRFunction& function = module_.functions.at(function_id);
         // 创建函数地址
         IRValue callee;
         callee.kind = IRValueKind::Global;

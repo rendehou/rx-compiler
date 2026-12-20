@@ -188,7 +188,7 @@ namespace rx::ir {
         );
 
 
-        IRValue integerConstant(std::int64_t number);
+        IRValue integerConstant(std::int64_t number, unsigned bits = 32);
 
         // 取得一个表达式的存储位置
         PlaceResult emitPlace(
@@ -208,6 +208,11 @@ namespace rx::ir {
             const IRValue& value,
             FunctionContext& context
         );
+
+        std::vector<std::pair<semantic::Type, FunctionId>> equal_helpers_;
+
+        FunctionId ensureEqualHelper(const semantic::Type& type);
+        IRValue emitEqual(const IRValue& left, const IRValue& right, const semantic::Type& type, FunctionContext& context);
 
         // 每个 Box / Vec 类型仅生成一个 Clone helper，递归类型不会无限展开。
         std::vector<std::pair<semantic::Type, FunctionId>> clone_helpers_;
