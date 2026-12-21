@@ -1167,6 +1167,11 @@ namespace rx::ir{
                 throw std::runtime_error("generateBinary");
         }
 
+        // 移位量只取低5位
+        if (opcode == IROpcode::Shl || opcode == IROpcode::AShr || opcode == IROpcode::LShr) {
+            right_value = context.builder.createBinary(IROpcode::And, right_value, integerConstant(31, 32));
+        }
+
         if (is_comparison) {
             value = context.builder.createICmp(
                 predicate,
@@ -1319,6 +1324,11 @@ namespace rx::ir{
 
             default:
                 throw std::runtime_error("generateAssignment");
+        }
+
+        // 移位量只取低5位
+        if (opcode == IROpcode::Shl || opcode == IROpcode::AShr || opcode == IROpcode::LShr) {
+            right_value = context.builder.createBinary(IROpcode::And, right_value, integerConstant(31, 32));
         }
 
         // 生成复合运算
