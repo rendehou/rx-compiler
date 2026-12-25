@@ -113,6 +113,122 @@ namespace rx::codegen {
                 type.kind == ir::IRTypeKind::LiteralStruct;
         }
 
+        // 记录ssa生命周期
+        struct LiveInterval {
+            ir::IRValue value;
+            ir::BlockId block = 0;
+            std::size_t begin = 0;
+            std::size_t end = 0;
+            bool has_definition = false;
+            bool same_block_uses = true;
+            bool can_use_register = false;
+        };
+
+        std::unordered_map<ir::ValueId, LiveInterval> recordSSALifetimes(
+            const ir::IRFunction& function
+        ) {
+            std::unordered_map<ir::ValueId, LiveInterval> intervals;
+            std::unordered_map<ir::BlockId, std::size_t> block_end_positions;
+
+            // 参数也记录生命周期，但暂时沿用原来的分配方式
+            for (const ir::IRValue& parameter : function.parameters) {
+                LiveInterval interval;
+                interval.value = parameter;
+                interval.same_block_uses = false;
+                intervals[parameter.id] = interval;
+            }
+
+            std::size_t position = 0;
+
+            // 先记录每个SSA值的定义位置
+            for (const ir::IRBasicBlock& block : function.blocks) {
+                for (const ir::IRInstruction& inst : block.instructions) {
+                    if (inst.has_result) {
+                        LiveInterval interval;
+                        interval.value = inst.result;
+                        interval.block = block.id;
+                        interval.begin = position;
+                        interval.end = position;
+                        interval.has_definition = true;
+                        interval.same_block_uses = true;
+                        interval.can_use_register =
+                            inst.opcode != ir::IROpcode::Alloca &&
+                            inst.opcode != ir::IROpcode::Call &&
+                            isScalar(inst.result.type);
+
+                        intervals[inst.result.id] = interval;
+                    }
+
+                    block_end_positions[block.id] = position;
+                    ++position;
+                }
+
+                if (block.instructions.empty()) {
+                    block_end_positions[block.id] = position;
+                }
+            }
+
+            // 再记录每个SSA值的使用位置
+            position = 0;
+
+            for (const ir::IRBasicBlock& block : function.blocks) {
+                for (const ir::IRInstruction& inst : block.instructions) {
+                    auto recordUse = [&](const ir::IRValue& value) {
+                        if (value.kind != ir::IRValueKind::Temporary &&
+                            value.kind != ir::IRValueKind::Parameter) {
+                            return;
+                        }
+
+                        auto it = intervals.find(value.id);
+                        if (it == intervals.end()) return;
+
+                        LiveInterval& interval = it->second;
+                        interval.end = std::max(interval.end, position);
+
+                        if (!interval.has_definition || interval.block != block.id) {
+                            interval.same_block_uses = false;
+                        }
+                    };
+
+                    for (const ir::IRValue& operand : inst.operands) {
+                        recordUse(operand);
+                    }
+
+                    recordUse(inst.callee);
+
+                    // Phi 的 incoming 在前驱边上使用，保守地不参与块内寄存器复用
+                    for (const ir::IRPhiIncoming& incoming : inst.incoming) {
+                        if (incoming.value.kind != ir::IRValueKind::Temporary &&
+                            incoming.value.kind != ir::IRValueKind::Parameter) {
+                            continue;
+                        }
+
+                        auto it = intervals.find(incoming.value.id);
+                        if (it == intervals.end()) continue;
+
+                        auto end_it = block_end_positions.find(incoming.block);
+                        if (end_it != block_end_positions.end()) {
+                            it->second.end = std::max(it->second.end, end_it->second);
+                        }
+
+                        it->second.same_block_uses = false;
+                    }
+
+                    ++position;
+                }
+            }
+
+            for (auto& entry : intervals) {
+                LiveInterval& interval = entry.second;
+                interval.can_use_register =
+                    interval.has_definition &&
+                    interval.same_block_uses &&
+                    interval.can_use_register;
+            }
+
+            return intervals;
+        }
+
     }
 
     CodeGenerator::CodeGenerator(const ir::IRModule& module) : module_(module) {}
@@ -257,6 +373,9 @@ namespace rx::codegen {
     void CodeGenerator::buildFrame(const ir::IRFunction& function) {
         frame_ = FrameLayout{};
 
+        // 记录ssa生命周期
+        const auto live_intervals = recordSSALifetimes(function);
+
         std::size_t cursor = 0;
         std::size_t next_register = 0;
 
@@ -289,11 +408,15 @@ namespace rx::codegen {
                     frame_.values[inst.result.id] = location;
                 }
                 else if (inst.has_result) {
-                    allocateValue(
-                        frame_, inst.result, cursor, next_register,
-                        sizeOf(inst.result.type), alignOf(inst.result.type),
-                        inst.opcode == ir::IROpcode::Call
-                    );
+                    auto interval = live_intervals.find(inst.result.id);
+
+                    if (interval == live_intervals.end() || !interval->second.can_use_register) {
+                        allocateValue(
+                            frame_, inst.result, cursor, next_register,
+                            sizeOf(inst.result.type), alignOf(inst.result.type),
+                            inst.opcode == ir::IROpcode::Call
+                        );
+                    }
                 }
 
                 // 计算函数调用需要的参数空间
@@ -320,6 +443,82 @@ namespace rx::codegen {
 
                     max_outgoing_size = std::max(max_outgoing_size, args_size);
                 }
+            }
+        }
+
+        // 按生命周期区间扫描，复用已经结束生命周期的寄存器
+        const std::size_t register_count = sizeof(valueRegisters) / sizeof(valueRegisters[0]);
+        std::vector<PhysReg> available_registers;
+
+        for (std::size_t i = next_register; i < register_count; ++i) {
+            available_registers.push_back(valueRegisters[i]);
+        }
+
+        struct ActiveInterval {
+            std::size_t end;
+            PhysReg reg;
+        };
+
+        for (const ir::IRBasicBlock& block : function.blocks) {
+            std::vector<const LiveInterval*> block_intervals;
+
+            for (const auto& entry : live_intervals) {
+                const LiveInterval& interval = entry.second;
+
+                if (interval.can_use_register && interval.block == block.id) {
+                    block_intervals.push_back(&interval);
+                }
+            }
+
+            std::sort(
+                block_intervals.begin(),
+                block_intervals.end(),
+                [](const LiveInterval* left, const LiveInterval* right) {
+                    if (left->begin != right->begin) {
+                        return left->begin < right->begin;
+                    }
+                    return left->value.id < right->value.id;
+                }
+            );
+
+            std::vector<ActiveInterval> active;
+            std::vector<PhysReg> free_registers = available_registers;
+
+            for (const LiveInterval* interval : block_intervals) {
+                // 右端点严格小于当前时间戳时，寄存器才可以复用
+                for (auto it = active.begin(); it != active.end();) {
+                    if (it->end < interval->begin) {
+                        free_registers.push_back(it->reg);
+                        it = active.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+
+                ValueLocation location;
+                location.size = sizeOf(interval->value.type);
+
+                if (!free_registers.empty()) {
+                    location.kind = LocationKind::Register;
+                    location.reg = free_registers.back();
+                    free_registers.pop_back();
+
+                    if (std::find(
+                        frame_.used_registers.begin(),
+                        frame_.used_registers.end(),
+                        location.reg
+                    ) == frame_.used_registers.end()) {
+                        frame_.used_registers.push_back(location.reg);
+                    }
+
+                    active.push_back({interval->end, location.reg});
+                } else {
+                    location.kind = LocationKind::Stack;
+                    location.offset = static_cast<int>(reserve(cursor, 4, 4));
+                    location.size = 4;
+                }
+
+                frame_.values[interval->value.id] = location;
             }
         }
 
