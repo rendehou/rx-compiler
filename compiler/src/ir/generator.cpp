@@ -1389,18 +1389,25 @@ namespace rx::ir{
         if (expr.category == ast::NodeKind::PathExpr) {
             semantic::BindingId binding_id = info_.symbols.getBindingId(expr.node_id);
 
-            // SSA 变量只有在真正需要地址时才分配内存。
-            if (context.locals.find(binding_id) == context.locals.end()) {
-                auto ssa = context.ssa_locals.find(binding_id);
-                if (ssa != context.ssa_locals.end()) {
+            auto ssa = context.ssa_locals.find(binding_id);
+            if (ssa != context.ssa_locals.end()) {
+                // Alloca 已由 IRBuilder 放到 entry；当前分支负责初始化自己使用的栈槽。
+                auto local = context.locals.find(binding_id);
+                if (local == context.locals.end()) {
                     IRPlace place;
                     place.type = lowerType(
                         info_.symbols.getBinding(binding_id).type
                     );
                     place.address = context.builder.createAlloca(place.type);
-                    context.builder.createStore(ssa->second, place.address);
-                    context.locals[binding_id] = place;
+                    local = context.locals.emplace(binding_id, place).first;
                 }
+
+                // 每个实际需要地址的控制流路径都先写入 SSA 当前值。
+                context.builder.createStore(ssa->second, local->second.address);
+
+                result.place = local->second;
+                result.has_place = true;
+                return result;
             }
 
             result.place = context.locals.at(binding_id);
