@@ -1,5 +1,6 @@
 #include "rx/ir/builder.hpp"
 #include "rx/ir/generator.hpp"
+#include <algorithm>
 #include <stdexcept>
 
 namespace rx::ir{
@@ -200,26 +201,41 @@ namespace rx::ir{
         return result;
     }
 
-    IRValue IRBuilder::createAlloca(const IRType& type) { //分配一个i32内存并返回指针
+    IRValue IRBuilder::createAlloca(const IRType& type) {
 
         if (type.kind == IRTypeKind::Void ||
-        (type.kind == IRTypeKind::Integer && type.bits == 0)) {
+            (type.kind == IRTypeKind::Integer && type.bits == 0)) {
             throw std::runtime_error("Invalid alloca type");
         }
 
         IRInstruction inst;
         inst.opcode = IROpcode::Alloca;
-
         inst.source_type = type;
 
         IRType ptype;
         ptype.kind = IRTypeKind::Pointer;
 
-        IRValue result = makeTemporary(ptype);//注意返回指针
+        IRValue result = makeTemporary(ptype);
         inst.has_result = true;
         inst.result = result;
 
-        appendInstruction(inst);
+        // 所有栈槽统一放在函数入口，保证地址支配函数内的所有使用。
+        IRFunction& function = module_.functions[function_];
+        if (function.blocks.empty()) {
+            throw std::runtime_error("createAlloca requires an entry block");
+        }
+
+        IRBasicBlock& entry = function.blocks.front();
+        auto position = std::find_if(
+            entry.instructions.begin(),
+            entry.instructions.end(),
+            [](const IRInstruction& existing) {
+                return existing.opcode != IROpcode::Alloca;
+            }
+        );
+
+        // 插入到已有 Alloca 之后、第一条普通指令之前。
+        entry.instructions.insert(position, inst);
 
         return result;
     }
