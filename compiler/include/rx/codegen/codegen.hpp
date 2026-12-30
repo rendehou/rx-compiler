@@ -35,12 +35,10 @@ namespace rx::codegen {
         int frame_size = 0;// 整个函数所用的栈空间
         int ra_offset = 0; // 返回地址
 
-        // 调用者提供的参数和返回，
-        int incoming_args_offset = 0; 
+        // 大聚合返回值由调用者提供地址
         int incoming_ret_offset = 0;
 
-        // 当前函数调用其它函数的使用参数
-        int outgoing_args_offset = 0;
+        // 栈参数和大聚合实参副本从 sp + 0 开始
         std::size_t outgoing_args_size = 0;
 
         std::unordered_map<ir::ValueId, ValueLocation> values;// 用于追踪SSA
@@ -104,7 +102,27 @@ namespace rx::codegen {
         void initializeParameters();
         void exitFunction();
 
-        bool isExternalFunction(const std::string& name) const;// 判断是否为内部函数
+        // 参数在 a0-a7 和栈上的位置
+        struct ABIArgument {
+            std::size_t first_register = 0;
+            std::size_t register_words = 0;
+            std::size_t words = 0;
+            std::size_t stack_offset = 0;
+            std::size_t copy_offset = 0;
+            bool indirect = false;
+        };
+
+        struct ABILayout {
+            std::vector<ABIArgument> arguments;
+            std::size_t stack_size = 0;
+        };
+
+        bool indirectReturn(const ir::IRType& type) const;
+        ABILayout layoutArguments(const std::vector<ir::IRValue>& arguments, const ir::IRType& return_type) const;
+
+        // t0 保存聚合对象地址，每次读写最多4字节
+        void loadAggregateWord(PhysReg dst, std::size_t offset, std::size_t bytes, bool aligned);
+        void storeAggregateWord(PhysReg src, std::size_t offset, std::size_t bytes, bool aligned);
     };
 
 } 
